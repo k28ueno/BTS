@@ -354,6 +354,10 @@ const ADMIN_SESSION_SLOT_IDS = Array.from({ length: ADMIN_MAX_SESSIONS }, (_, i)
 const ADMIN_SESSION_SLOT_SQL = `INSERT INTO admin_session (id, token, updated_at) VALUES ${ADMIN_SESSION_SLOT_IDS.slice(1).map(id => `(${id}, NULL, now())`).join(', ')} ON CONFLICT (id) DO NOTHING;`;
 const ADMIN_SESSION_STALE_MS = 60000; // この時間ハートビートが途絶えたら「異常終了（クラッシュ等）」とみなしロックを解放可能にする
 // トップ画面に表示する大会事務局の連絡先（メール・Instagram）。マスタ設定の項目ではなく固定表示
+// 表彰状の全体の印刷（「印刷 / PDF保存」）を、今回の大会ではロックする。解除するときはfalseにする。
+// ロックするのは、代わりの印刷（ベース印刷・本印刷）があるバドミントン記念柄だけ
+const LOCK_CERT_FULL_PRINT = true;
+
 const CONTACT_EMAIL = 'kihoku.bad.2026.kba@gmail.com';
 const CONTACT_INSTAGRAM = 'kihoku_bad_2026_kba';
 const DEFAULT_ADMIN_IDLE_TIMEOUT_MINUTES = 10; // 無操作で自動ログオフするまでの時間の既定値（分）。マスタ設定で変更可能
@@ -8702,16 +8706,20 @@ export default function App() {
               : certList;
             const certCountText = `${certList.length}件×${CERT_COPIES}部＝${certList.length * CERT_COPIES}枚`;
 
+            const isFullPrintLocked = LOCK_CERT_FULL_PRINT && config.certTemplate === 'badminton';
+            const isFullPrintDisabled = isFullPrintLocked || certList.length === 0;
+
             return (
               <div>
                 <h3 className="text-xl font-bold mb-4">表彰状</h3>
                 <div className="mb-6 flex flex-wrap items-center gap-4">
                   <button
                     onClick={() => setCertPrintMode('all')}
-                    disabled={certList.length === 0}
-                    className={`font-bold px-5 py-2.5 rounded shadow-sm flex items-center gap-2 ${certList.length === 0 ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-[#2c5f4e] hover:bg-[#1f4236] text-white'}`}
+                    disabled={isFullPrintDisabled}
+                    title={isFullPrintLocked ? '今回はロックしています。「ベース印刷」と「本印刷」を使ってください' : undefined}
+                    className={`font-bold px-5 py-2.5 rounded shadow-sm flex items-center gap-2 ${isFullPrintDisabled ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-[#2c5f4e] hover:bg-[#1f4236] text-white'}`}
                   >
-                    🖨️ 印刷 / PDF保存
+                    {isFullPrintLocked ? '🔒' : '🖨️'} 印刷 / PDF保存
                   </button>
                   {config.certTemplate === 'badminton' && (
                     <>
@@ -8989,7 +8997,7 @@ export default function App() {
                       ['コート進行・スコア', '各コートへの対戦カード割り当て、試合状況（コール・受付・進行中・完了）の管理、ゲーム別スコア入力・棄権（不戦勝）処理、公式スコアシートの印刷を行います。コールのあと「コール完了（試合受付へ）」を押すと「スコアシートを印刷しますか？」と確認が出て、「はい」を選んだときだけ印刷の画面が開きます（「いいえ」なら印刷せずに進みます）。画面上部の「スコアシート(白紙)印刷」から、選手名等を空欄にした手書き用スコアシートを印刷することもできます。パソコンなどの広い画面では、「コート配置状況」は画面の上部に固定され、下の優先対戦リストをスクロールしても、コートが見えたままになります（画面の高さに収まらないときは、コートの枠の中でスクロールします）。下の「優先対戦リスト」は、両ペアとも受付済で空いている試合が上に並びます。試合結果を入力すると、そのコートで続けて試合できる組（同じクラスの試合を優先し、直前の勝者・敗者＝次の審判予定のペアを含まない試合）が先頭に「第〇コート向け」と表示されます。複数のコートで結果が入っているときは、結果が入力された順に上から並びます。未受付のペアを含む試合や、他のコートで使用中の試合は後ろに下がります。'],
                       ['試合結果明細', '全試合の結果・状態を一覧表示し、試合受付〜スコア入力の実績所要時間と、行ったゲーム数から、1ゲームの平均時間を算出してマスタ設定へ反映できます。完了済みの試合は一覧から直接「スコア修正」ボタンでスコアを修正でき、順位表・決勝トーナメントへも自動的に反映されます。'],
                       ['結果PDF', '各クラスの優勝・準優勝（3位決定戦を実施した場合は3位も）を、新聞社等への掲載用にA4形式でまとめます。ブラウザの印刷機能からPDF保存できます。'],
-                      ['表彰状', '決勝が終了した各クラスの優勝・準優勝（3位決定戦を実施した場合は3位も。準決勝の片方が不戦勝で、負けた組が1組だけのときは、3位決定戦なしでその組が3位）の表彰状を自動生成します（バドミントン記念柄はA4縦向き、それ以外はA4横向き）。ペアの2人にそれぞれ渡すため、「印刷 / PDF保存」と「本印刷」では同じ表彰状を2部ずつ出力します（印刷の画面の部数は1のままにしてください）。「ベース印刷」は1部（1枚）だけ出力するので、必要な枚数を印刷の画面の部数で指定してください。発行団体名・代表者名はマスタ設定の「表彰状設定」で変更できます。バドミントン記念柄では、「ベース印刷（名前等なし）」でクラス名・入賞名・選手名・所属名を抜いた用紙だけを先に印刷しておき、その用紙に「本印刷（名前等のみ）」で、抜いた項目だけを重ねて印刷することもできます。背景のグラフィックは、印刷の設定にかかわらず印刷されます。印鑑は、マスタ設定で印影画像をアップロードしたときだけ印刷されます（未登録の場合は何も印刷されません）。'],
+                      ['表彰状', '決勝が終了した各クラスの優勝・準優勝（3位決定戦を実施した場合は3位も。準決勝の片方が不戦勝で、負けた組が1組だけのときは、3位決定戦なしでその組が3位）の表彰状を自動生成します（バドミントン記念柄はA4縦向き、それ以外はA4横向き）。ペアの2人にそれぞれ渡すため、「印刷 / PDF保存」と「本印刷」では同じ表彰状を2部ずつ出力します（印刷の画面の部数は1のままにしてください）。「ベース印刷」は1部（1枚）だけ出力するので、必要な枚数を印刷の画面の部数で指定してください。今回の大会では、バドミントン記念柄の「印刷 / PDF保存」はロックしています（🔒の表示。「ベース印刷」と「本印刷」を使ってください）。発行団体名・代表者名はマスタ設定の「表彰状設定」で変更できます。バドミントン記念柄では、「ベース印刷（名前等なし）」でクラス名・入賞名・選手名・所属名を抜いた用紙だけを先に印刷しておき、その用紙に「本印刷（名前等のみ）」で、抜いた項目だけを重ねて印刷することもできます。背景のグラフィックは、印刷の設定にかかわらず印刷されます。印鑑は、マスタ設定で印影画像をアップロードしたときだけ印刷されます（未登録の場合は何も印刷されません）。'],
                       ['データ管理', 'テストデータ生成、データのバックアップ／復元、試合結果や全データの初期化を行います。「表彰状テスト」では、予選・決勝トーナメントを実際に進行させなくても、選択したクラスの決勝結果をランダムなダミーデータで作成し、表彰状のデザイン確認ができます。「データベースの切替（本番 / テスト）」では、この端末だけ本番DBとテストDBを切り替えられます（詳しくは下の「よくある操作・困ったときは」をご覧ください）。'],
                     ].map(([title, desc]) => (
                       <div key={title} className="bg-gray-50 border rounded-lg p-3">

@@ -746,6 +746,16 @@ function planTournamentResultChange({ match, matches, slotCount, previousResult,
   return plan;
 }
 
+// 出場クラスの設定を保存するときに、改名とみなす組み合わせ［旧名, 新名］を求める。
+// 同じ並び順の項目のうち、旧名が新しい一覧に無く、新名が元の一覧に無いものだけを改名とする。
+// クラスが減った場合は並び順がずれるため、改名とはみなさない
+function planClassRename(oldClasses, newClasses) {
+  if (newClasses.length < oldClasses.length) return [];
+  return oldClasses
+    .map((oldName, i) => [oldName, newClasses[i]])
+    .filter(([oldName, newName]) => newName && newName !== oldName && !newClasses.includes(oldName) && !oldClasses.includes(newName));
+}
+
 export default function App() {
   const [currentTab, setCurrentTab] = useState('home'); 
   const [dashTab, setDashTab] = useState('matches');
@@ -2461,9 +2471,19 @@ export default function App() {
       // 旧クラス名のまま残ってしまうため、同じ並び順の項目を「改名」とみなして追従させる
       const { data: prevSettings } = await supabase.from('settings').select('classes').eq('id', 1).single();
       const oldClasses = prevSettings?.classes || [];
-      const renameMap = oldClasses
-        .map((oldName, i) => [oldName, config.classes[i]])
-        .filter(([oldName, newName]) => newName && newName !== oldName);
+      const renameMap = planClassRename(oldClasses, config.classes);
+      // 改名ではなく一覧から無くなるクラスに、エントリーや試合が残っている場合は保存しない（画面に表示されなくなるため）
+      const renamedNames = new Set(renameMap.map(([oldName]) => oldName));
+      const lostClasses = oldClasses.filter(name => !config.classes.includes(name) && !renamedNames.has(name) &&
+        (entries.some(e => e.cls === name) || matches.some(m => m.cls === name)));
+      if (lostClasses.length > 0) {
+        setDialog({
+          title: "設定を保存できません",
+          message: `出場クラス【${lostClasses.join('】【')}】には、エントリーまたは試合があるため、削除できません。クラス名を変える場合は、クラスの追加・削除とは分けて、名前だけを変えて保存してください。`,
+          onClose: () => setDialog(null)
+        });
+        return;
+      }
 
       if (renameMap.length > 0) {
         // 試合の id には "M-旧クラス名-グループ-...", "T-旧クラス名-枠-枠", "T3-旧クラス名" のように
@@ -2611,10 +2631,11 @@ export default function App() {
         setLastCourtReferees({});
         setLockedReferees({});
         // 予選結果が消える以上、それに基づく決勝トーナメントのシード配置も古いまま残すと辻褄が合わないためリセットする
-        setEntries(prev => prev.map(e => ({ ...e, tournamentPosition: null })));
+        // 同着の抽選で決めた順位も、前の結果に対するものなので消す
+        setEntries(prev => prev.map(e => ({ ...e, tournamentPosition: null, tieRank: null })));
         if (isSupabaseConfigured) {
           await supabase.from('matches').delete().gt('created_at', '1970-01-01');
-          await supabase.from('entries').update({ tournamentposition: null }).gt('created_at', '1970-01-01');
+          await supabase.from('entries').update({ tournamentposition: null, tie_rank: null }).gt('created_at', '1970-01-01');
         }
         setDialog({ title: "削除完了", message: "すべての試合結果・コート進行状態、および決勝トーナメントの配置を削除しました。", onClose: () => setDialog(null) });
       }
@@ -3727,14 +3748,15 @@ export default function App() {
     // 古い予選結果を引きずって決勝ブラケットに残り続けないよう合わせて破棄する。
     // 一括生成で続けて呼ばれても、直前に作った他のクラスの対戦カードが消えないよう、最新の一覧を基にする
     setMatches(prev => [...prev.filter(m => !isReplacedMatch(m)), ...newClassMatches]);
-    setEntries(prev => prev.map(e => e.cls === targetCls ? { ...e, tournamentPosition: null } : e));
+    // 同着の抽選で決めた順位（tieRank）も、作り直し前の結果に対するものなので消す
+    setEntries(prev => prev.map(e => e.cls === targetCls ? { ...e, tournamentPosition: null, tieRank: null } : e));
 
     if (isSupabaseConfigured) {
       await supabase.from('matches').delete().eq('cls', targetCls).in('match_type', ['league', 'tournament']);
       if (dbInserts.length > 0) {
         await supabase.from('matches').insert(dbInserts);
       }
-      await supabase.from('entries').update({ tournamentposition: null }).eq('cls', targetCls);
+      await supabase.from('entries').update({ tournamentposition: null, tie_rank: null }).eq('cls', targetCls);
     }
     return totalGenerated;
   };
@@ -4396,6 +4418,19 @@ export default function App() {
     // 姓・名は保存時に結合し、従来どおり氏名1本の文字列（p1Name/p2Name）としても保持する
     const p1Name = `${entryForm.p1LastName}${entryForm.p1FirstName}`;
     const p2Name = `${entryForm.p2LastName}${entryForm.p2FirstName}`;
+    // クラスを変えると、変更前のクラスの対戦カードやグループ分けと食い違う
+    const editingEntry = entries.find(ent => ent.id === currentEditId);
+    const isClassChanged = !!editingEntry && editingEntry.cls !== entryForm.cls;
+    if (isClassChanged && matches.some(m => String(m.team1Id) === String(currentEditId) || String(m.team2Id) === String(currentEditId))) {
+      setDialog({
+        title: "クラスを変更できません",
+        message: isAdminLoggedIn
+          ? `このペアは【${editingEntry.cls}】の対戦カードに含まれているため、クラスを変更できません。先に「ドロー編成」で「未割り当て」へ移してください（試合が始まったクラスは移せません）。`
+          : "このペアは対戦カードに含まれているため、クラスを変更できません。事務局へご連絡ください。",
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
     const dbPayload = {
       cls: entryForm.cls,
       contact: entryForm.contact,
@@ -4415,7 +4450,9 @@ export default function App() {
       p2firstfurigana: entryForm.p2FirstFurigana,
       p2club: entryForm.club,
       p2fee: feeCat,
-      club_rank: clubRankValue
+      club_rank: clubRankValue,
+      // クラスが変わった場合は、変更前のクラスのグループ分けと順位を引き継がない
+      ...(isClassChanged ? { group: '未割り当て', tournamentposition: null, tie_rank: null } : {})
     };
 
     if (isSupabaseConfigured) {
@@ -4426,7 +4463,7 @@ export default function App() {
       }
     }
 
-    setEntries(entries.map(ent => ent.id === currentEditId ? { ...entryForm, p1Name, p2Name, p1Club: entryForm.club, p2Club: entryForm.club, p1Fee: feeCat, p2Fee: feeCat, feeCategory: feeCat, clubRank: clubRankValue, id: currentEditId, password: ent.password, checkedIn: ent.checkedIn, group: ent.group, tournamentPosition: ent.tournamentPosition } : ent));
+    setEntries(entries.map(ent => ent.id === currentEditId ? { ...entryForm, p1Name, p2Name, p1Club: entryForm.club, p2Club: entryForm.club, p1Fee: feeCat, p2Fee: feeCat, feeCategory: feeCat, clubRank: clubRankValue, id: currentEditId, password: ent.password, checkedIn: ent.checkedIn, group: isClassChanged ? '未割り当て' : ent.group, tournamentPosition: isClassChanged ? null : ent.tournamentPosition, tieRank: isClassChanged ? null : ent.tieRank } : ent));
     setDialog({ title: "更新完了", message: "登録内容を更新しました。", onClose: () => { setDialog(null); setCurrentTab(isAdminLoggedIn ? 'admin' : 'home'); } });
     setEditMode(false);
     setCurrentEditId(null);
@@ -5205,9 +5242,24 @@ export default function App() {
     return '';
   };
 
+  const showLeagueResultLocked = (cls) => {
+    setScoreModal(null);
+    setDialog({
+      title: "修正不可",
+      message: `【${cls}】は決勝の対戦カードが既にコール済のため、予選の試合結果は修正・取り消しできません。`,
+      onClose: () => setDialog(null)
+    });
+  };
+
   const handleResetScore = async (matchId) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
+
+    // 保存と同じ条件で、予選の結果を取り消せないようにする（取り消すと、入力し直せなくなるため）
+    if (targetMatch.matchType === 'league' && isFinalCalled(targetMatch.cls)) {
+      showLeagueResultLocked(targetMatch.cls);
+      return;
+    }
 
     // 決勝トーナメントは、勝ち上がりを元に戻せることを先に確認する
     const tournamentChange = getTournamentChangePlan(targetMatch, null);
@@ -5306,11 +5358,7 @@ export default function App() {
     // 決勝の対戦カードが既にコール済（〜完了）まで進んでいる場合、予選の結果を
     // 今さら修正するとグループ順位・決勝トーナメントの枠と食い違ってしまうため禁止する
     if (targetMatch.matchType === 'league' && isFinalCalled(targetMatch.cls)) {
-      setDialog({
-        title: "修正不可",
-        message: `【${targetMatch.cls}】は決勝の対戦カードが既にコール済のため、予選の試合結果は修正できません。`,
-        onClose: () => setDialog(null)
-      });
+      showLeagueResultLocked(targetMatch.cls);
       return;
     }
 
@@ -5410,6 +5458,11 @@ export default function App() {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
     const winnerId = String(targetMatch.team1Id) === String(loserId) ? targetMatch.team2Id : targetMatch.team1Id;
+
+    if (targetMatch.matchType === 'league' && isFinalCalled(targetMatch.cls)) {
+      showLeagueResultLocked(targetMatch.cls);
+      return;
+    }
 
     const tournamentChange = getTournamentChangePlan(targetMatch, { winnerId, loserId });
     if (tournamentChange.blockedBy) {

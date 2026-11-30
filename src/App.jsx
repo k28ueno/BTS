@@ -3349,7 +3349,8 @@ export default function App() {
 
     setEntries(entries.map(ent => {
       if (ent.id === entryId) return { ...ent, tournamentPosition: position };
-      if (ent.tournamentPosition === position) return { ...ent, tournamentPosition: null };
+      // 枠番号はクラスごとに同じ番号を使うため、同じクラスの組だけを枠から外す
+      if (ent.cls === cls && ent.tournamentPosition === position) return { ...ent, tournamentPosition: null };
       return ent;
     }));
 
@@ -3357,7 +3358,7 @@ export default function App() {
     setTapMoveSelection(prev => (prev && prev.kind === 'entry' && prev.id === entryId) ? null : prev);
 
     if (isSupabaseConfigured) {
-      await supabase.from('entries').update({ tournamentposition: null }).eq('tournamentposition', position).eq('cls', drawClass);
+      await supabase.from('entries').update({ tournamentposition: null }).eq('tournamentposition', position).eq('cls', cls);
       await supabase.from('entries').update({ tournamentposition: position }).eq('id', entryId);
     }
   };

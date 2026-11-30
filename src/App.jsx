@@ -2997,7 +2997,28 @@ export default function App() {
     setRefereeEditModal(null);
   };
 
-  const moveEntryToGroup = async (entryId, targetGroup) => {
+  // 予選の組分けを変えると、そのクラスの対戦カードを作り直すことになる。
+  // 1試合でも始まっていれば（コートに配置、または結果を入力）、結果が失われるため変更させない
+  const hasClassMatchStarted = (cls) => matches.some(m => m.cls === cls && (m.status !== 'waiting' || m.courtNumber !== null || isMatchScored(m)));
+  // 確認ダイアログを表示している間に状態が変わることがあるため、「はい」を押した時点の最新の処理を呼び出せるようにする
+  const drawActionRef = useRef({});
+
+  const showRegroupBlocked = (cls) => setDialog({
+    title: "グループ変更不可",
+    message: `【${cls}】は試合が始まっている（コートに配置、または結果が入力されている）ため、組分けを変更できません。変更すると対戦カードが作り直され、結果が失われます。欠場する組は「棄権」で処理してください。組分けをやり直す場合は、先に結果の取り消し（スコア解除）とコート配置の解除をしてください。`,
+    onClose: () => setDialog(null)
+  });
+
+  const confirmRegroup = (cls, run) => setDialog({
+    title: "予選の対戦カードを作り直します",
+    message: `【${cls}】の対戦カードは作成済みですが、まだ試合は始まっていません。組分けを変更すると、このクラスの対戦カードを作り直します（試合番号も振り直されます）。よろしいですか？`,
+    confirmText: "変更して作り直す",
+    confirmBg: "bg-orange-500 hover:bg-orange-600",
+    onConfirm: async () => { setDialog(null); await run(); },
+    onClose: () => setDialog(null)
+  });
+
+  const moveEntryToGroup = async (entryId, targetGroup, confirmed = false) => {
     if (!entryId) return;
     const targetEntry = entries.find(ent => ent.id === entryId);
     if (targetEntry && targetEntry.group === targetGroup) return;
@@ -3009,6 +3030,15 @@ export default function App() {
         message: `【${targetEntry.cls}】は予選リーグが終了済みのため、グループ編成を変更できません。変更すると対戦カードが再生成され、既存の結果が失われます。`,
         onClose: () => setDialog(null)
       });
+      return;
+    }
+    if (targetEntry && hasClassMatchStarted(targetEntry.cls)) {
+      showRegroupBlocked(targetEntry.cls);
+      return;
+    }
+    if (targetEntry && !confirmed && matches.some(m => m.cls === targetEntry.cls)) {
+      setTapMoveSelection(null);
+      confirmRegroup(targetEntry.cls, () => drawActionRef.current.moveEntryToGroup(entryId, targetGroup, true));
       return;
     }
     const updatedEntries = entries.map(ent => ent.id === entryId ? { ...ent, group: targetGroup } : ent);
@@ -3025,6 +3055,8 @@ export default function App() {
       await generateLeagueMatches(targetEntry.cls, updatedEntries);
     }
   };
+
+  drawActionRef.current.moveEntryToGroup = moveEntryToGroup;
 
   const handleDrop = async (e, targetGroup) => {
     e.preventDefault();
@@ -3465,11 +3497,19 @@ export default function App() {
     setPrintDrawSheet({ type, cls: drawClass, withStandings });
   };
 
-  const handleAutoDraw = async () => {
+  const handleAutoDraw = async (confirmed = false) => {
+    if (hasClassMatchStarted(drawClass)) {
+      showRegroupBlocked(drawClass);
+      return;
+    }
     // 受付前（未受付）の組も含め、そのクラスの全エントリーを組み合わせの対象にする
     const checkedInEntries = entries.filter(e => e.cls === drawClass);
     if (checkedInEntries.length === 0) {
       setDialog({ title: "ドロップ不可", message: `${drawClass} のエントリーがありません。`, onClose: () => setDialog(null) });
+      return;
+    }
+    if (!confirmed && matches.some(m => m.cls === drawClass)) {
+      confirmRegroup(drawClass, () => drawActionRef.current.autoDraw(true));
       return;
     }
     const groups = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
@@ -3502,6 +3542,8 @@ export default function App() {
     const matchCount = await generateLeagueMatches(drawClass, newEntries);
     setDialog({ title: "完了", message: `${checkedInEntries.length} 組の自動振り分けと予選対戦カード（${matchCount}試合）の生成が完了しました！`, onClose: () => setDialog(null) });
   };
+
+  drawActionRef.current.autoDraw = handleAutoDraw;
 
   // 総当たり戦の対戦カードを組む。チーム数が偶数か奇数かで方式を分ける
   const buildRoundRobinPairs = (teams) => {
@@ -7628,13 +7670,16 @@ export default function App() {
                  {drawType === 'league' ? (
                    <>
                      <button
-                       onClick={handleAutoDraw}
-                       disabled={isLeagueComplete(drawClass)}
-                       title={isLeagueComplete(drawClass) ? `【${drawClass}】の予選リーグは既に終了しています` : undefined}
-                       className={`px-4 py-2 rounded font-bold shadow-sm ${isLeagueComplete(drawClass) ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-orange-500 hover:bg-orange-600 text-white'}`}
+                       onClick={() => handleAutoDraw()}
+                       disabled={isLeagueComplete(drawClass) || hasClassMatchStarted(drawClass)}
+                       title={isLeagueComplete(drawClass) ? `【${drawClass}】の予選リーグは既に終了しています` : hasClassMatchStarted(drawClass) ? `【${drawClass}】は試合が始まっているため、組分けを変更できません` : undefined}
+                       className={`px-4 py-2 rounded font-bold shadow-sm ${(isLeagueComplete(drawClass) || hasClassMatchStarted(drawClass)) ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-orange-500 hover:bg-orange-600 text-white'}`}
                      >
                         組を自動ランダム振り分け
                      </button>
+                     {!isLeagueComplete(drawClass) && hasClassMatchStarted(drawClass) && (
+                        <span className="text-xs text-gray-500 font-bold">※ 試合が始まっているため、組分けは変更できません</span>
+                     )}
                      <button
                        onClick={() => handlePrintDrawSheet('league', false)}
                        className="px-4 py-2 rounded font-bold shadow-sm bg-white border border-gray-300 hover:bg-gray-50 text-gray-700"
@@ -9106,7 +9151,7 @@ export default function App() {
                     {[
                       ['スコアを間違えて入力してしまった', '該当試合の「スコア修正」ボタンからいつでもゲーム別に修正できます。「コート進行・スコア」画面のほか、「試合結果明細」画面の各行からも同じボタンで修正できます。ただし、その予選試合のクラスで決勝の対戦カードが既にコール済（〜完了）の場合は、順位表・決勝トーナメントの枠との食い違いを防ぐため予選の修正はできません（ボタンが「修正不可」と表示されます）。決勝トーナメントの試合は、点数だけの修正はいつでもできます。勝敗が変わる修正や取り消しは、後の試合（次の回戦・3位決定戦）が待機中の場合だけできます。勝者を変えると後の対戦カードの出場組が入れ替わり、取り消すと後の対戦カードが削除されるため、結果を入力し直してから対戦カードを生成し直してください。'],
                       ['当日急にペア（選手）が変わった', 'エントリー管理の「編集」で氏名・所属を変更して保存すれば、グループ分け・対戦カード・決勝トーナメント表・コートの審判表示などへそのまま反映されます（作り直し不要）。受付期間終了後でも、管理者による編集は可能です。'],
-                      ['グループ分けをやり直したい', '予選リーグが「終了済」になる前であれば、組をドラッグ／タップで別グループへ移動すると対戦カードが自動的に再生成されます。終了済クラスは結果保護のため変更できません。'],
+                      ['グループ分けをやり直したい', 'そのクラスの試合がまだ1つも始まっていなければ、組をドラッグ／タップで別グループへ移動するか、「組を自動ランダム振り分け」を押すと、確認のうえで対戦カードを作り直します（対戦カードがまだ無いときは、確認は出ません）。コートに置いた・結果が入った試合が1つでもあるクラスは、結果保護のため変更できません。欠場する組は「棄権」で処理してください。'],
                       ['決勝トーナメントの枠（組み合わせ・不戦勝の組）を手動で変えたい', 'ドロー編成の「決勝トーナメント」タブでは、自動配置（「予選順位からトーナメント位置を自動初期反映」）と手動配置のどちらでもできます。手動では、予選が終わると、左の「未配置」に並ぶ決勝進出組を、ドラッグ（またはタップして枠をタップ）して、自由に配置できます（自動のボタンを押さずに、最初から手動で配置しても構いません）。自動で入った配置を、あとから手動で変えることもできます。埋まっている枠へ置くと、元にいた組は「未配置」に戻ります（入れ替えは2回の操作です）。決勝トーナメントの対戦カードを作成済みでも、まだ試合が始まっていなければ、枠を変えたときに確認画面が出て、対戦カードを新しい配置で作り直します（試合番号も振り直されます）。コートに置いた・結果が入った試合が1つでもあるクラスは、枠を変更できません。「予選順位からトーナメント位置を自動初期反映」を押し直した場合も、未開始なら対戦カードを作り直します。'],
                       ['予選リーグのグループを4つ以上に増やしたい／減らしたい', 'グループ一覧の右端にある「＋グループを追加」ボタンを押すと、次のグループ（D、E…）が空の状態で表示され、A〜Cと同様に組をドラッグ／タップで配置できます。組が0件で一番右端のグループには「✕」が表示され、押すとそのグループを非表示に戻せます（間のグループは削除できません）。'],
                       ['対戦カードを全部作り直したい', 'データ管理の「試合結果のみ初期化」で、エントリー情報を残したまま試合結果とコート進行状態だけをリセットできます。'],

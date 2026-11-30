@@ -7593,7 +7593,7 @@ export default function App() {
           {adminTab === 'draw' && (() => {
             const isDrawClassLeagueFinished = isLeagueComplete(drawClass);
             return (
-            <div className="w-full overflow-hidden">
+            <div className="w-full overflow-clip">
               <div className="bg-amber-50 border border-amber-200 text-amber-900 px-4 py-2.5 rounded-lg mb-4 text-xs font-bold flex items-center justify-between">
                  <span>ℹ️ ドロー編成は受付前（未受付）の組も含め、そのクラスの全エントリーが対象です。未受付の組には「未受付」と表示されます。</span>
                  <span className="bg-amber-200 text-amber-800 px-2 py-0.5 rounded font-mono">
@@ -7898,14 +7898,17 @@ export default function App() {
                   );
                 })()}
                 <div className="flex gap-6">
+                   {/* 未配置の欄は画面に固定し、表の下の枠まで送っても、組を選んだり戻したりできるようにする。
+                       高さは、ページの一番下まで送ったときの下の余白（約140px）を引き、欄の上端がヘッダーに隠れないようにする */}
                    <div
-                     className={`w-1/3 rounded-lg p-3 border-2 border-dashed ${tapMoveSelection && tapMoveSelection.kind === 'entry' ? 'bg-orange-50 border-orange-400' : 'bg-gray-100 border-gray-300'}`}
+                     style={{ '--app-header-h': `${appHeaderHeight}px` }}
+                     className={`w-1/3 sticky top-[calc(var(--app-header-h)+8px)] self-start flex flex-col min-h-[240px] max-h-[calc(100vh-var(--app-header-h)-150px)] rounded-lg p-3 border-2 border-dashed ${tapMoveSelection && tapMoveSelection.kind === 'entry' ? 'bg-orange-50 border-orange-400' : 'bg-gray-100 border-gray-300'}`}
                      onDragOver={handleDragOver}
                      onDrop={handleRemoveTournamentPosition}
                      onClick={handleUnassignZoneTap}
                    >
                       <h4 className="font-bold mb-3 border-b-2 pb-2">未配置 / 決勝進出組</h4>
-                      <div className="space-y-2 max-h-[500px] overflow-y-auto">
+                      <div className="space-y-2 flex-1 min-h-0 overflow-y-auto">
                          {getUnplacedQualifiedEntries(drawClass).map(ent => {
                            const isSelected = tapMoveSelection && tapMoveSelection.kind === 'entry' && tapMoveSelection.id === ent.id;
                            return (

@@ -3581,9 +3581,20 @@ export default function App() {
   };
 
   const generateClassLeagueMatches = async (targetCls, currentEntriesList) => {
-    setLastCourtReferees({});
-    setLockedReferees({});
     const activeEntries = currentEntriesList || entries;
+    // 作り直すのはこのクラスの対戦カードだけのため、審判の記録も、このクラスに関わる分だけを消す
+    // （全部消すと、進行中の他のクラスの審判が決め直されて変わってしまう）
+    const isReplacedMatch = (m) => m.cls === targetCls && (m.matchType === 'league' || m.matchType === 'tournament');
+    const classTeamIds = new Set(activeEntries.filter(e => e.cls === targetCls).map(e => String(e.id)));
+    const replacedMatchIds = matches.filter(isReplacedMatch).map(m => m.id);
+    setLastCourtReferees(prev => Object.fromEntries(Object.entries(prev).filter(([, ref]) =>
+      !classTeamIds.has(String(ref.mainId)) && !classTeamIds.has(String(ref.lineId))
+    )));
+    setLockedReferees(prev => {
+      const next = { ...prev };
+      replacedMatchIds.forEach(id => { delete next[id]; });
+      return next;
+    });
     const groups = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
     const clsEntries = activeEntries.filter(e => e.cls === targetCls);
@@ -3611,10 +3622,6 @@ export default function App() {
         }
       }
     });
-
-    // 予選をやり直す場合、そのクラスの旧・決勝トーナメント対戦カードとシード配置はもう無効なので、
-    // 古い予選結果を引きずって決勝ブラケットに残り続けないよう合わせて破棄する
-    const otherMatches = matches.filter(m => !(m.cls === targetCls && (m.matchType === 'league' || m.matchType === 'tournament')));
 
     const newClassMatches = [];
     let orderCounter = 1;
@@ -3671,8 +3678,10 @@ export default function App() {
       });
     }
 
-    const updatedMatches = [...otherMatches, ...newClassMatches];
-    setMatches(updatedMatches);
+    // 予選をやり直す場合、そのクラスの旧・決勝トーナメント対戦カードとシード配置はもう無効なので、
+    // 古い予選結果を引きずって決勝ブラケットに残り続けないよう合わせて破棄する。
+    // 一括生成で続けて呼ばれても、直前に作った他のクラスの対戦カードが消えないよう、最新の一覧を基にする
+    setMatches(prev => [...prev.filter(m => !isReplacedMatch(m)), ...newClassMatches]);
     setEntries(prev => prev.map(e => e.cls === targetCls ? { ...e, tournamentPosition: null } : e));
 
     if (isSupabaseConfigured) {

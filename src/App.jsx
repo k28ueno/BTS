@@ -1951,16 +1951,29 @@ export default function App() {
   // 進行状況・対戦表を開くとき、閲覧パスワードが設定されていれば、入力を求める。
   // 設定の有無は、パスワード自体を取得せずに「設定済みか」だけを問い合わせ、入力済みの確認も、一致する行があるかで確かめる。
   // 管理者ログイン中、パスワード未設定、DBに保存用の列が無い場合は、そのまま表示する
+  // 返り値：true＝表示する／false＝パスワードが違う（または入力が必要）／null＝通信できず確認できない
   const checkDashboardAccess = async (typedPassword) => {
     if (!isSupabaseConfigured || adminLoggedInRef.current) { setDashboardAccess('open'); return true; }
+    let stored = null;
+    try { stored = localStorage.getItem(VIEWER_UNLOCK_STORAGE_KEY); } catch (e) { stored = null; }
+    // 通信できない場合：この端末で入力済み（以前に確認できた）なら表示し、そうでなければ入力画面で知らせる
+    const onUnreachable = () => {
+      if (typedPassword == null && stored) { setDashboardAccess('open'); return true; }
+      setDashboardAccess('locked');
+      setViewerPasswordError('通信できないため、確認できませんでした。電波の良い場所で、もう一度お試しください。');
+      return null;
+    };
     try {
       const { data: configured, error } = await supabase.from('settings').select('id').eq('id', 1).not('viewer_password', 'is', null).maybeSingle();
-      if (error) { setDashboardAccess('open'); return true; } // 列が無い等：パスワードなしで動作する
+      if (error) {
+        if (isMissingColumnError(error, 'viewer_password')) { setDashboardAccess('open'); return true; } // 保存用の列が無い：パスワードなしで動作する
+        return onUnreachable();
+      }
       if (!configured) { setDashboardAccess('open'); return true; }
-      let candidate = typedPassword;
-      if (candidate == null) { try { candidate = localStorage.getItem(VIEWER_UNLOCK_STORAGE_KEY); } catch (e) { candidate = null; } }
+      const candidate = typedPassword == null ? stored : typedPassword;
       if (candidate) {
-        const { data: matched } = await supabase.from('settings').select('id').eq('id', 1).eq('viewer_password', normalizeViewerPassword(candidate)).maybeSingle();
+        const { data: matched, error: matchError } = await supabase.from('settings').select('id').eq('id', 1).eq('viewer_password', normalizeViewerPassword(candidate)).maybeSingle();
+        if (matchError) return onUnreachable();
         if (matched) {
           try { localStorage.setItem(VIEWER_UNLOCK_STORAGE_KEY, normalizeViewerPassword(candidate)); } catch (e) { /* 保存できなくても閲覧はできる */ }
           setDashboardAccess('open');
@@ -1972,8 +1985,7 @@ export default function App() {
       return false;
     } catch (err) {
       console.error('閲覧パスワードの確認に失敗しました:', err);
-      setDashboardAccess('locked');
-      return false;
+      return onUnreachable();
     }
   };
   useEffect(() => {
@@ -4333,9 +4345,23 @@ export default function App() {
     }
   };
 
+  // 通信中に「エントリーを確定する」を続けて押しても、同じ組が二重に登録されないようにする
+  const entrySubmittingRef = useRef(false);
+  const [isEntrySubmitting, setIsEntrySubmitting] = useState(false);
   const handleEntrySubmit = async (e) => {
     e.preventDefault();
+    if (entrySubmittingRef.current) return;
+    entrySubmittingRef.current = true;
+    setIsEntrySubmitting(true);
+    try {
+      await submitNewEntry();
+    } finally {
+      entrySubmittingRef.current = false;
+      setIsEntrySubmitting(false);
+    }
+  };
 
+  const submitNewEntry = async () => {
     const periodCheck = checkEntryPeriod(config);
     if (!periodCheck.ok) {
       setDialog({ title: "受付期間外です", message: periodCheck.message, onClose: () => setDialog(null) });
@@ -4463,17 +4489,20 @@ export default function App() {
       setDialog({ title: "エラー", message: "パスワードは半角数字4桁で入力してください。", onClose: () => setDialog(null) });
       return;
     }
+    // 受付IDは、全角の数字や、先頭の0を省いた入力（例：1）も受け付ける
+    const typedId = String(editLogin.id || '').normalize('NFKC').trim();
+    const loginId = /^\d{1,4}$/.test(typedId) ? typedId.padStart(4, '0') : typedId;
     // 参加者向け画面には他の人の連絡先・パスワードを配信しないため、IDとパスワードが一致する1件だけをDBに照会する
     let target = null;
     if (isSupabaseConfigured) {
-      const { data, error } = await supabase.from('entries').select('*').eq('id', editLogin.id).eq('password', editLogin.password).maybeSingle();
+      const { data, error } = await supabase.from('entries').select('*').eq('id', loginId).eq('password', editLogin.password).maybeSingle();
       if (error) {
         setDialog({ title: "エラー", message: "登録内容を確認できませんでした。通信状況を確認して再度お試しください。", onClose: () => setDialog(null) });
         return;
       }
       target = data ? mapEntryRow(data) : null;
     } else {
-      target = entries.find(ent => ent.id === editLogin.id && ent.password === editLogin.password) || null;
+      target = entries.find(ent => ent.id === loginId && ent.password === editLogin.password) || null;
     }
     if (target) {
       setEntryForm({ ...target, feeCategory: target.feeCategory || target.p1Fee || '一般' });
@@ -6597,7 +6626,7 @@ export default function App() {
 
       <div className="bg-white border-2 rounded-xl p-6 shadow-sm space-y-3">
         <h3 className="font-extrabold text-lg text-gray-800">② 登録内容を修正・取消する</h3>
-        <p className="text-sm text-gray-600 leading-relaxed">トップ画面の「修正・取消」から、エントリー時のID（またはお名前）と合言葉でログインすると、登録内容の修正や取消ができます。</p>
+        <p className="text-sm text-gray-600 leading-relaxed">トップ画面の「修正・取消」から、エントリー時の受付IDと合言葉（パスワード）でログインすると、登録内容の修正や取消ができます。</p>
         <ul className="text-sm text-gray-600 list-disc pl-5 space-y-1">
           <li>修正・取消ができるのは申込締切までです。締切後にパートナーの変更などが必要になった場合は、事務局へご連絡ください（事務局側で修正できます）。</li>
           <li>ペアのお名前を修正すると、組み合わせ表や審判表示にもそのまま反映されます。</li>
@@ -6640,6 +6669,7 @@ export default function App() {
           {[
             ['予選リーグで勝敗・得失点差・総得点まで全く同じ組が出たら？', 'その場合は当日、事務局によるジャンケンまたは抽選で順位を決定します。決定次第、順位表・決勝トーナメントに反映されます。'],
             ['合言葉（パスワード）を忘れてしまった', '事務局本部までお声がけください。'],
+            ['受付IDを忘れてしまった', 'トップ画面の「確認」で、お名前や所属クラブ名から検索すると、受付IDを確認できます。'],
             ['申込締切後にパートナーが変わることになった', '締切後は「修正・取消」からは変更できません。事務局へご連絡ください。事務局側でペアのお名前を修正すると、組み合わせ表などにも反映されます。'],
             ['エントリーしたのに「受付期間外です」と表示される', '申込期間（トップ画面の大会要項に記載）の前後はエントリーできません。期間内に改めてお試しください。'],
           ].map(([q, a]) => (
@@ -7002,8 +7032,8 @@ export default function App() {
         </div>
 
         <div className="flex flex-col gap-3">
-          <button type="submit" className="w-full bg-orange-500 text-white font-bold py-4 rounded-lg shadow-lg text-lg hover:bg-orange-600 transition-colors">
-            {editMode ? '変更を保存する' : 'エントリーを確定する'}
+          <button type="submit" disabled={!editMode && isEntrySubmitting} className="w-full bg-orange-500 text-white font-bold py-4 rounded-lg shadow-lg text-lg hover:bg-orange-600 transition-colors disabled:bg-gray-400 disabled:cursor-wait">
+            {editMode ? '変更を保存する' : isEntrySubmitting ? '送信中です…' : 'エントリーを確定する'}
           </button>
           {editMode && (
             <button 
@@ -7020,11 +7050,13 @@ export default function App() {
   );
 
   const entrySearchHasQuery = entrySearchName.trim() !== '' || entrySearchClub.trim() !== '';
+  // 姓と名の間に空白を入れて入力しても見つかるよう、空白と全角・半角、大文字・小文字の違いを無視する
+  const normalizeSearchText = (text) => String(text || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
   const entrySearchResults = entrySearchHasQuery ? entries.filter(ent => {
-    const nameQ = entrySearchName.trim();
-    const clubQ = entrySearchClub.trim();
-    const nameMatch = !nameQ || `${ent.p1Name || ''}${ent.p2Name || ''}`.includes(nameQ);
-    const clubMatch = !clubQ || (ent.club || '').includes(clubQ);
+    const nameQ = normalizeSearchText(entrySearchName);
+    const clubQ = normalizeSearchText(entrySearchClub);
+    const nameMatch = !nameQ || [ent.p1Name, ent.p2Name].map(normalizeSearchText).join('').includes(nameQ);
+    const clubMatch = !clubQ || normalizeSearchText(ent.club).includes(clubQ);
     return nameMatch && clubMatch;
   }) : [];
 
@@ -7087,12 +7119,11 @@ export default function App() {
         <input 
           type="password" 
           inputMode="numeric"
-          maxLength={4}
           placeholder="パスワード（数字4桁）" 
           className="w-full p-3 border rounded bg-gray-50" 
           required 
           value={editLogin.password} 
-          onChange={e => setEditLogin({...editLogin, password: e.target.value.replace(/\D/g, '')})} 
+          onChange={e => setEditLogin({...editLogin, password: e.target.value.normalize('NFKC').replace(/\D/g, '').slice(0, 4)})} 
         />
         <button type="submit" className="w-full bg-blue-600 text-white font-bold py-3 rounded-lg shadow mt-4">ログイン</button>
         <button type="button" onClick={() => setCurrentTab('home')} className="w-full text-gray-500 hover:text-gray-800 font-bold py-2">キャンセル</button>
@@ -7104,7 +7135,7 @@ export default function App() {
     e.preventDefault();
     if (!viewerPasswordInput.trim()) return;
     const ok = await checkDashboardAccess(viewerPasswordInput);
-    if (!ok) setViewerPasswordError('パスワードが違います。');
+    if (ok === false) setViewerPasswordError('パスワードが違います。');
   };
 
   const viewDashboardLock = (

@@ -2788,7 +2788,9 @@ export default function App() {
       config: config,
       entries: entries,
       matches: matches,
-      lastCourtReferees: lastCourtReferees
+      lastCourtReferees: lastCourtReferees,
+      // コートに置いた時点で確定した審判（復元したときに、同じ審判になるようにする）
+      lockedReferees: Object.fromEntries(Object.entries(lockedReferees).filter(([id]) => matches.some(m => m.id === id)))
     };
 
     const jsonStr = JSON.stringify(backupData, null, 2);
@@ -2826,109 +2828,140 @@ export default function App() {
           confirmBg: "bg-[#2c5f4e] hover:bg-[#1f4236]",
           onConfirm: async () => {
             setLoading(true);
-            
+            const restoredLocks = data.lockedReferees || {};
+
+            if (isSupabaseConfigured) {
+              // 保存に失敗したら、その時点で中止して知らせる
+              let step = '大会設定の保存';
+              let dataChanged = false;
+              const ensureSaved = ({ error }) => { if (error) throw new Error(error.message); };
+              try {
+                const payloadSettings = {
+                  id: 1,
+                  title: data.config.title,
+                  date: data.config.date,
+                  timeopen: data.config.timeOpen,
+                  timereception: data.config.timeReception,
+                  timestart: data.config.timeStart,
+                  venue: data.config.venue,
+                  entrystartdate: data.config.entryStartDate,
+                  deadline: data.config.deadline,
+                  notes: data.config.notes,
+                  announcement: data.config.announcement,
+                  contactphone: data.config.contactPhone,
+                  orgname: data.config.orgName,
+                  chiefname: data.config.chiefName,
+                  sealimageurl: data.config.sealImageUrl,
+                  certtemplate: data.config.certTemplate,
+                  certfont: data.config.certFont,
+                  sponsors: data.config.sponsors,
+                  classes: data.config.classes,
+                  courts: data.config.courts,
+                  maincourts: data.config.mainCourts || {},
+                  fees: data.config.fees,
+                  advancementcondition: serializeAdvancement(data.config),
+                  avgmatchduration: data.config.avgGameDuration,
+                  lunchbreakstart: data.config.lunchBreakStart,
+                  lunchbreakend: data.config.lunchBreakEnd,
+                  adminidletimeoutminutes: data.config.adminIdleTimeoutMinutes,
+                  matchrules: data.config.matchRules
+                };
+
+                // 失敗しても元のデータが残るよう、削除より先に大会設定を保存する
+                ensureSaved(await supabase.from('settings').upsert(payloadSettings));
+
+                step = 'これまでのエントリーの削除';
+                ensureSaved(await supabase.from('entries').delete().gt('created_at', '1970-01-01'));
+                dataChanged = true;
+                step = 'これまでの試合の削除';
+                ensureSaved(await supabase.from('matches').delete().gt('created_at', '1970-01-01'));
+
+                step = 'エントリーの保存';
+                if (data.entries.length > 0) {
+                  const dbEntries = data.entries.map(ent => ({
+                    id: ent.id,
+                    cls: ent.cls,
+                    contact: ent.contact,
+                    email: ent.email,
+                    club: ent.club,
+                    p1name: ent.p1Name,
+                    p1lastname: ent.p1LastName,
+                    p1firstname: ent.p1FirstName,
+                    p1lastfurigana: ent.p1LastFurigana,
+                    p1firstfurigana: ent.p1FirstFurigana,
+                    p1club: ent.p1Club,
+                    p1fee: ent.p1Fee,
+                    p2name: ent.p2Name,
+                    p2lastname: ent.p2LastName,
+                    p2firstname: ent.p2FirstName,
+                    p2lastfurigana: ent.p2LastFurigana,
+                    p2firstfurigana: ent.p2FirstFurigana,
+                    p2club: ent.p2Club,
+                    p2fee: ent.p2Fee,
+                    password: ent.password,
+                    checkedin: ent.checkedIn,
+                    group: ent.group,
+                    tournamentposition: ent.tournamentPosition,
+                    club_rank: ent.clubRank ?? null,
+                    tie_rank: ent.tieRank ?? null
+                  }));
+                  ensureSaved(await supabase.from('entries').insert(dbEntries));
+                }
+
+                step = '試合の保存';
+                if (data.matches.length > 0) {
+                  const dbMatches = data.matches.map(m => ({
+                    id: m.id,
+                    cls: m.cls,
+                    group_name: m.group,
+                    match_type: m.matchType,
+                    court_number: m.courtNumber,
+                    team1_id: m.team1Id,
+                    team2_id: m.team2Id,
+                    team1_score: m.team1Score,
+                    team2_score: m.team2Score,
+                    match_rule: m.matchRule || null,
+                    game_scores: m.gameScores || [],
+                    forfeit_winner_id: m.forfeitWinnerId || null,
+                    status: m.status,
+                    match_order: m.matchOrder,
+                    match_no: m.matchNo || null,
+                    in_progress_at: m.inProgressAt || null,
+                    completed_at: m.completedAt || null,
+                    manual_referee: m.manualReferee || null,
+                    locked_referee: restoredLocks[m.id] || null
+                  }));
+                  let result = await supabase.from('matches').insert(dbMatches);
+                  // 確定した審判を保存する列が無いデータベースでは、その列を除いて保存し直す
+                  if (result.error && /locked_referee/.test(result.error.message || '')) {
+                    result = await supabase.from('matches').insert(dbMatches.map(({ locked_referee, ...row }) => row));
+                  }
+                  ensureSaved(result);
+                }
+              } catch (err) {
+                console.error('バックアップの復元に失敗しました:', err);
+                setLoading(false);
+                setDialog({
+                  title: "復元に失敗しました",
+                  message: `「${step}」で失敗しました（${err.message}）。${dataChanged ? 'データベースは復元の途中の状態です。' : 'エントリーと試合のデータは変更していません。'}通信状況を確認して、同じファイルでもう一度復元してください。`,
+                  onClose: () => setDialog(null)
+                });
+                return;
+              }
+            }
+
             setConfig(data.config);
             setClassRows((data.config.classes || []).map(parseClassSuffix));
             setSponsorsText((data.config.sponsors || []).join(','));
             setEntries(data.entries);
             setMatches(data.matches);
-            if (data.lastCourtReferees) {
-              setLastCourtReferees(data.lastCourtReferees);
-            }
-
-            if (isSupabaseConfigured) {
-              await supabase.from('entries').delete().gt('created_at', '1970-01-01');
-              await supabase.from('matches').delete().gt('created_at', '1970-01-01');
-
-              const payloadSettings = {
-                id: 1,
-                title: data.config.title,
-                date: data.config.date,
-                timeopen: data.config.timeOpen,
-                timereception: data.config.timeReception,
-                timestart: data.config.timeStart,
-                venue: data.config.venue,
-                entrystartdate: data.config.entryStartDate,
-                deadline: data.config.deadline,
-                notes: data.config.notes,
-                announcement: data.config.announcement,
-                contactphone: data.config.contactPhone,
-                orgname: data.config.orgName,
-                chiefname: data.config.chiefName,
-                sealimageurl: data.config.sealImageUrl,
-                certtemplate: data.config.certTemplate,
-                certfont: data.config.certFont,
-                sponsors: data.config.sponsors,
-                classes: data.config.classes,
-                courts: data.config.courts,
-                maincourts: data.config.mainCourts || {},
-                fees: data.config.fees,
-                advancementcondition: serializeAdvancement(data.config),
-                avgmatchduration: data.config.avgGameDuration,
-                lunchbreakstart: data.config.lunchBreakStart,
-                lunchbreakend: data.config.lunchBreakEnd,
-                adminidletimeoutminutes: data.config.adminIdleTimeoutMinutes,
-                matchrules: data.config.matchRules
-              };
-              await supabase.from('settings').upsert(payloadSettings);
-
-              if (data.entries.length > 0) {
-                const dbEntries = data.entries.map(ent => ({
-                  id: ent.id,
-                  cls: ent.cls,
-                  contact: ent.contact,
-                  email: ent.email,
-                  club: ent.club,
-                  p1name: ent.p1Name,
-                  p1lastname: ent.p1LastName,
-                  p1firstname: ent.p1FirstName,
-                  p1lastfurigana: ent.p1LastFurigana,
-                  p1firstfurigana: ent.p1FirstFurigana,
-                  p1club: ent.p1Club,
-                  p1fee: ent.p1Fee,
-                  p2name: ent.p2Name,
-                  p2lastname: ent.p2LastName,
-                  p2firstname: ent.p2FirstName,
-                  p2lastfurigana: ent.p2LastFurigana,
-                  p2firstfurigana: ent.p2FirstFurigana,
-                  p2club: ent.p2Club,
-                  p2fee: ent.p2Fee,
-                  password: ent.password,
-                  checkedin: ent.checkedIn,
-                  group: ent.group,
-                  tournamentposition: ent.tournamentPosition,
-                  club_rank: ent.clubRank ?? null,
-                  tie_rank: ent.tieRank ?? null
-                }));
-                await supabase.from('entries').insert(dbEntries);
-              }
-
-              if (data.matches.length > 0) {
-                const dbMatches = data.matches.map(m => ({
-                  id: m.id,
-                  cls: m.cls,
-                  group_name: m.group,
-                  match_type: m.matchType,
-                  court_number: m.courtNumber,
-                  team1_id: m.team1Id,
-                  team2_id: m.team2Id,
-                  team1_score: m.team1Score,
-                  team2_score: m.team2Score,
-                  match_rule: m.matchRule || null,
-                  game_scores: m.gameScores || [],
-                  forfeit_winner_id: m.forfeitWinnerId || null,
-                  status: m.status,
-                  match_order: m.matchOrder,
-                  match_no: m.matchNo || null,
-                  in_progress_at: m.inProgressAt || null,
-                  completed_at: m.completedAt || null
-                }));
-                await supabase.from('matches').insert(dbMatches);
-              }
-            }
+            setLastCourtReferees(data.lastCourtReferees || {});
+            // 復元した確定審判は保存済みとして扱う（切り替え前の内容が書き戻されないようにする）
+            lockedSyncRef.current = Object.fromEntries(Object.entries(restoredLocks).map(([id, ref]) => [id, JSON.stringify(ref)]));
+            setLockedReferees(restoredLocks);
 
             setLoading(false);
-            setDialog({ title: "復元完了", message: "バックアップデータからの復元が完了しました！", onClose: () => setDialog(null) });
+            setDialog({ title: "復元完了", message: `バックアップデータからの復元が完了しました！（エントリー${data.entries.length}組、試合${data.matches.length}件）`, onClose: () => setDialog(null) });
           },
           onClose: () => setDialog(null)
         });
@@ -3765,7 +3798,7 @@ export default function App() {
     return await generateClassLeagueMatches(targetCls, currentEntriesList);
   };
 
-  const handleAutoDrawTournament = async () => {
+  const handleAutoDrawTournament = async (confirmed = false) => {
     const classLeagueMatches = matches.filter(m => m.cls === drawClass && m.matchType === 'league');
     
     if (classLeagueMatches.length === 0) {
@@ -3797,6 +3830,19 @@ export default function App() {
       setDialog({
         title: "自動反映不可",
         message: `【${drawClass}】の決勝トーナメントは既に開始されています。この状態で予選順位から自動反映すると、既に勝ち上がった組の枠が消えてしまうため実行できません。`,
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
+
+    const tieGroups = getUnresolvedQualifyingTieGroups(drawClass);
+    if (confirmed !== true && tieGroups.length > 0) {
+      setDialog({
+        title: "同着の順位が決まっていません",
+        message: `【${drawClass}】${getTieWarningText(tieGroups)}`,
+        confirmText: "このまま配置する",
+        confirmBg: "bg-orange-500 hover:bg-orange-600",
+        onConfirm: async () => { setDialog(null); await drawActionRef.current.autoDrawTournament(true); },
         onClose: () => setDialog(null)
       });
       return;
@@ -4094,6 +4140,39 @@ export default function App() {
     if (clsCompletedLeagueOnCourt.length > 0) parts.push(`予選で使用中だったコート${clsCompletedLeagueOnCourt.length}面を解放`);
     setDialog({ title: "決勝トーナメント対戦カード生成完了", message: `【${cls}】: ${parts.join('、')}しました。`, onClose: () => setDialog(null) });
   };
+
+  drawActionRef.current.autoDrawTournament = handleAutoDrawTournament;
+
+  // 「決勝トーナメント対戦カードを生成」ボタン。置き忘れや未確定の同着があれば、確認してから生成する
+  const handleGenerateTournamentClick = async (confirmed = false) => {
+    const warnings = [];
+    const unplaced = getUnplacedQualifiedEntries(drawClass);
+    if (unplaced.length > 0) {
+      const names = unplaced.slice(0, 4).map(e => getTeamNameWithClub(e.id)).join('、');
+      warnings.push(`未配置の決勝進出組が${unplaced.length}組あります（${names}${unplaced.length > 4 ? ' ほか' : ''}）。このまま生成すると、その組は出場できず、空いた枠の相手は不戦勝になります。`);
+    }
+    // 同着の警告は、最初に対戦カードを作るときだけ出す
+    const hasCards = matches.some(m => m.cls === drawClass && m.matchType === 'tournament');
+    const tieGroups = hasCards ? [] : getUnresolvedQualifyingTieGroups(drawClass);
+    if (tieGroups.length > 0) warnings.push(getTieWarningText(tieGroups));
+    if (confirmed !== true && warnings.length > 0) {
+      setDialog({
+        title: "生成の前に確認してください",
+        message: (
+          <div className="text-left space-y-2 text-sm">
+            {warnings.map((text, i) => <p key={i} className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3">⚠️ {text}</p>)}
+          </div>
+        ),
+        confirmText: "このまま生成する",
+        confirmBg: "bg-orange-500 hover:bg-orange-600",
+        onConfirm: async () => { setDialog(null); await drawActionRef.current.generateTournament(true); },
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
+    await generateTournamentMatches(drawClass);
+  };
+  drawActionRef.current.generateTournament = handleGenerateTournamentClick;
 
   // 準決勝で敗れた2組による3位決定戦の対戦カードを生成する（任意機能）。
   // 時間の都合等で実施しない大会もあるため、決勝トーナメントの自動進行には含めず、
@@ -5601,6 +5680,18 @@ export default function App() {
 
   // 同着グループの並び替え（ドラッグ／▲▼）を確定するまでの作業中の順序を保持する
   const [tieOrderDraft, setTieOrderDraft] = useState({});
+
+  // 予選が終了したクラスで、決勝へ進む順位に、抽選などの結果が未入力の同着があるグループ
+  const getUnresolvedQualifyingTieGroups = (cls) => {
+    if (!isLeagueComplete(cls)) return [];
+    const numPerGroup = getNumPerGroup(cls);
+    return ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].filter(g => {
+      if (!entries.some(e => e.cls === cls && e.group === g)) return false;
+      const qualifiedIds = new Set(getGroupStandings(cls, g).slice(0, numPerGroup).map(e => e.id));
+      return getTieClusters(cls, g).some(c => !c.resolved && c.members.some(m => qualifiedIds.has(m.id)));
+    });
+  };
+  const getTieWarningText = (groups) => `グループ${groups.join('・')}に、順位が決まっていない同着の組があります。このまま進めると、番号の順で順位が決まります。先に、赤い表示の欄で抽選などの順位を入力して確定してください。`;
 
   const getTieClusterKey = (cls, group, cluster) => `${cls}-${group}-${cluster.members.map(m => m.id).sort().join('_')}`;
 
@@ -7755,7 +7846,7 @@ export default function App() {
                  ) : (
                    <>
                      <button
-                       onClick={handleAutoDrawTournament}
+                       onClick={() => handleAutoDrawTournament()}
                        disabled={isTournamentComplete(drawClass) || hasTournamentProgressed(drawClass)}
                        title={isTournamentComplete(drawClass) ? `【${drawClass}】の決勝トーナメントは既に終了しています` : hasTournamentProgressed(drawClass) ? `【${drawClass}】の決勝トーナメントは既に開始されているため、誤操作防止のためボタンを無効化しています` : undefined}
                        className={`px-4 py-2 rounded font-bold shadow-sm ${(isTournamentComplete(drawClass) || hasTournamentProgressed(drawClass)) ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-orange-500 hover:bg-orange-600 text-white'}`}
@@ -7763,7 +7854,7 @@ export default function App() {
                         予選順位からトーナメント位置を自動初期反映
                      </button>
                      <button
-                       onClick={() => generateTournamentMatches(drawClass)}
+                       onClick={() => handleGenerateTournamentClick()}
                        disabled={isTournamentComplete(drawClass)}
                        title={isTournamentComplete(drawClass) ? `【${drawClass}】の決勝トーナメントは既に終了しています` : undefined}
                        className={`px-4 py-2 rounded font-bold shadow-sm flex items-center gap-1 ${isTournamentComplete(drawClass) ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-700 text-white'}`}
@@ -9197,7 +9288,7 @@ export default function App() {
               {/* 6. 予選順位が完全に同着の場合 */}
               <div className="bg-white border-2 rounded-xl p-6 shadow-sm space-y-3">
                  <h4 className="font-extrabold text-xl text-gray-800 mb-1 flex items-center gap-2">⑥ 予選順位が完全に同着の場合</h4>
-                 <p className="text-sm text-gray-600 leading-relaxed">勝敗数・得失点差・総得点のすべてが同じ組が出た場合、システムでは順位を自動的に決定できません。「ドロー編成」→「決勝トーナメント」タブを開くと、該当グループの順位表が赤色で表示されます。当日ジャンケンまたは抽選で順位を決定し、同着の組の行をドラッグ（スマホ等タッチ操作の場合は▲▼ボタン）で正しい順に並べ替えたうえで「この順序で確定」ボタンを押してください。確定すると、予選順位表・決勝トーナメントの進出組に自動的に反映されます。なお「当日の進行状況・対戦表」（参加者向け画面）には、順位確定までの間「順位は事務局にて決定次第、更新されます」という注意書きのみが表示され、参加者側からの入力はできません。</p>
+                 <p className="text-sm text-gray-600 leading-relaxed">勝敗数・得失点差・総得点のすべてが同じ組が出た場合、システムでは順位を自動的に決定できません。「ドロー編成」→「決勝トーナメント」タブを開くと、該当グループの順位表が赤色で表示されます。当日ジャンケンまたは抽選で順位を決定し、同着の組の行をドラッグ（スマホ等タッチ操作の場合は▲▼ボタン）で正しい順に並べ替えたうえで「この順序で確定」ボタンを押してください。確定すると、予選順位表・決勝トーナメントの進出組に自動的に反映されます。決勝へ進む順位に未確定の同着があるまま、自動配置や対戦カードの生成をしようとすると、確認画面が出ます。なお「当日の進行状況・対戦表」（参加者向け画面）には、順位確定までの間「順位は事務局にて決定次第、更新されます」という注意書きのみが表示され、参加者側からの入力はできません。</p>
               </div>
 
               {/* 7. よくある操作・トラブル対応 */}
@@ -9208,11 +9299,11 @@ export default function App() {
                       ['スコアを間違えて入力してしまった', '該当試合の「スコア修正」ボタンからいつでもゲーム別に修正できます。「コート進行・スコア」画面のほか、「試合結果明細」画面の各行からも同じボタンで修正できます。ただし、その予選試合のクラスで決勝の対戦カードが既にコール済（〜完了）の場合は、順位表・決勝トーナメントの枠との食い違いを防ぐため予選の修正はできません（ボタンが「修正不可」と表示されます）。決勝トーナメントの試合は、点数だけの修正はいつでもできます。勝敗が変わる修正や取り消しは、後の試合（次の回戦・3位決定戦）が待機中の場合だけできます。勝者を変えると後の対戦カードの出場組が入れ替わり、取り消すと後の対戦カードが削除されるため、結果を入力し直してから対戦カードを生成し直してください。'],
                       ['当日急にペア（選手）が変わった', 'エントリー管理の「編集」で氏名・所属を変更して保存すれば、グループ分け・対戦カード・決勝トーナメント表・コートの審判表示などへそのまま反映されます（作り直し不要）。受付期間終了後でも、管理者による編集は可能です。'],
                       ['グループ分けをやり直したい', 'そのクラスの試合がまだ1つも始まっていなければ、組をドラッグ／タップで別グループへ移動するか、「組を自動ランダム振り分け」を押すと、確認のうえで対戦カードを作り直します（対戦カードがまだ無いときは、確認は出ません）。コートに置いた・結果が入った試合が1つでもあるクラスは、結果保護のため変更できません。欠場する組は「棄権」で処理してください。'],
-                      ['決勝トーナメントの枠（組み合わせ・不戦勝の組）を手動で変えたい', 'ドロー編成の「決勝トーナメント」タブでは、自動配置（「予選順位からトーナメント位置を自動初期反映」）と手動配置のどちらでもできます。手動では、予選が終わると、左の「未配置」に並ぶ決勝進出組を、ドラッグ（またはタップして枠をタップ）して、自由に配置できます（自動のボタンを押さずに、最初から手動で配置しても構いません）。自動で入った配置を、あとから手動で変えることもできます。埋まっている枠へ置くと、元にいた組は「未配置」に戻ります（入れ替えは2回の操作です）。決勝トーナメントの対戦カードを作成済みでも、まだ試合が始まっていなければ、枠を変えたときに確認画面が出て、対戦カードを新しい配置で作り直します（試合番号も振り直されます）。コートに置いた・結果が入った試合が1つでもあるクラスは、枠を変更できません。「予選順位からトーナメント位置を自動初期反映」を押し直した場合も、未開始なら対戦カードを作り直します。'],
+                      ['決勝トーナメントの枠（組み合わせ・不戦勝の組）を手動で変えたい', 'ドロー編成の「決勝トーナメント」タブでは、自動配置（「予選順位からトーナメント位置を自動初期反映」）と手動配置のどちらでもできます。手動では、予選が終わると、左の「未配置」に並ぶ決勝進出組を、ドラッグ（またはタップして枠をタップ）して、自由に配置できます（自動のボタンを押さずに、最初から手動で配置しても構いません）。自動で入った配置を、あとから手動で変えることもできます。埋まっている枠へ置くと、元にいた組は「未配置」に戻ります（入れ替えは2回の操作です）。決勝トーナメントの対戦カードを作成済みでも、まだ試合が始まっていなければ、枠を変えたときに確認画面が出て、対戦カードを新しい配置で作り直します（試合番号も振り直されます）。コートに置いた・結果が入った試合が1つでもあるクラスは、枠を変更できません。「予選順位からトーナメント位置を自動初期反映」を押し直した場合も、未開始なら対戦カードを作り直します。未配置の決勝進出組が残ったまま「決勝トーナメント対戦カードを生成」を押すと、確認画面が出ます。'],
                       ['予選リーグのグループを4つ以上に増やしたい／減らしたい', 'グループ一覧の右端にある「＋グループを追加」ボタンを押すと、次のグループ（D、E…）が空の状態で表示され、A〜Cと同様に組をドラッグ／タップで配置できます。組が0件で一番右端のグループには「✕」が表示され、押すとそのグループを非表示に戻せます（間のグループは削除できません）。'],
                       ['対戦カードを全部作り直したい', 'データ管理の「試合結果のみ初期化」で、エントリー情報を残したまま試合結果とコート進行状態だけをリセットできます。'],
                       ['決勝トーナメントの枠数がおかしい', '決勝の枠数（2/4/8/16枠）は「グループ数×進出条件」から自動計算されます。進出条件はマスタ設定の「決勝トーナメント進出条件（部ごと）」で、部ごとに「1位のみ」「2位まで」「3位まで」から選べます。進出組数（グループ数×進出する順位の数）が16組を超える部（「3位まで」で6グループ以上など）は、決勝トーナメントを自動で配置できません。進出条件を変えるか、手動で配置してください。'],
-                      ['作業前にバックアップを取りたい', 'データ管理の「①データをローカルに退避」からJSONファイルとして保存できます。テストデータ生成前には自動でバックアップの要否を確認するダイアログが出ます。'],
+                      ['作業前にバックアップを取りたい', 'データ管理の「①データをローカルに退避」からJSONファイルとして保存できます。ファイルには、大会設定・エントリー・試合結果・審判の割り当てが含まれ、「②保存ファイルから復元」で元に戻せます（途中で失敗した場合は画面で知らせるので、同じファイルでもう一度復元してください）。テストデータ生成前には自動でバックアップの要否を確認するダイアログが出ます。'],
                       ['管理者パスワードを変更したい', 'マスタ設定の「管理者パスワードの変更」で、現在のパスワードと新しいパスワード（8文字以上）を入力して変更できます。変更後のパスワードは暗号化（ソルト付きハッシュ）して保存されます。初回のみ、Supabaseで「ALTER TABLE settings ADD COLUMN IF NOT EXISTS admin_password_hash text;」を実行する必要があります（未実行の場合は、変更時に手順が表示されます）。変更するまでは初期パスワードでログインできます。変更したパスワードは、テストDBに切り替えている間も同じものを使います。'],
                       ['管理者パスワードを忘れた', '現在のパスワードがわからないと画面からは変更できません。Supabaseの SQL Editor で「UPDATE settings SET admin_password_hash = NULL WHERE id = 1;」を実行すると、初期パスワードでログインできるようになります。ログイン後、すぐにマスタ設定の「管理者パスワードの変更」で新しいパスワードを設定してください。'],
                       ['管理者ログインができない（既に他の端末でログイン中）', '同時にログインできるのは2台までです。使い終わったら必ず「ログアウト」してください。3台目は、先にどれかをログアウトするまでログインできません（画面を閉じた端末は、約1分で自動的に枠が空きます）。一定時間操作がない場合は自動的にログオフされます（既定10分、マスタ設定の「管理者ログイン設定」で変更でき、「ログオフしない」を選ぶと自動ログオフを行いません）。2台目のログインを初めて使うときは、Supabaseで表示されるSQL（admin_sessionテーブルに2台目の枠を追加するもの）を一度だけ実行する必要があります。'],

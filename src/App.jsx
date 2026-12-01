@@ -29,6 +29,9 @@ const isTestDb = isSupabaseConfigured && readIsTestDb();
 let dbWriteErrorHandler = null;
 // 書き込みが成功したことの通知先。他の端末へ「更新した」と知らせて、すぐ取り直してもらうために使う
 let dbWriteSuccessHandler = null;
+// 試合への書き込みのうち、まだ終わっていないもの。DBの状態を確かめる前に、自分の書き込みが終わるのを待つために使う
+const pendingMatchWrites = new Set();
+const waitForMatchWrites = () => Promise.allSettled([...pendingMatchWrites]);
 const DB_WRITE_METHODS = ['insert', 'update', 'upsert', 'delete'];
 const observeDbWrite = (builder, table, method) => {
   const originalThen = builder.then.bind(builder);
@@ -39,18 +42,28 @@ const observeDbWrite = (builder, table, method) => {
     if (table === 'entries' && method === 'insert' && error && error.code === '23505') return;
     dbWriteErrorHandler({ table, method, code: error && error.code, message: (error && error.message) || '' });
   };
-  builder.then = (onFulfilled, onRejected) => originalThen(
-    (result) => {
-      if (result && result.error) notify(result.error);
-      else if (dbWriteSuccessHandler && table !== 'admin_session') dbWriteSuccessHandler(table);
-      return onFulfilled ? onFulfilled(result) : result;
-    },
-    (err) => {
-      notify(err);
-      if (onRejected) return onRejected(err);
-      throw err;
+  builder.then = (onFulfilled, onRejected) => {
+    let markDone = () => {};
+    if (table === 'matches') {
+      const pending = new Promise(resolve => { markDone = resolve; });
+      pendingMatchWrites.add(pending);
+      pending.then(() => pendingMatchWrites.delete(pending));
     }
-  );
+    return originalThen(
+      (result) => {
+        markDone();
+        if (result && result.error) notify(result.error);
+        else if (dbWriteSuccessHandler && table !== 'admin_session') dbWriteSuccessHandler(table);
+        return onFulfilled ? onFulfilled(result) : result;
+      },
+      (err) => {
+        markDone();
+        notify(err);
+        if (onRejected) return onRejected(err);
+        throw err;
+      }
+    );
+  };
   return builder;
 };
 const supabase = supabaseClient && {
@@ -929,6 +942,7 @@ export default function App() {
   const readFailureCountRef = useRef(0);
   const lastResyncRef = useRef(0);
   const lockedSyncRef = useRef({}); // 試合ID → DBと同期済みの確定審判（JSON文字列）。差分だけを書き込むために保持する
+  const movingMatchIdsRef = useRef(new Map()); // コートへ置けるかを確かめている途中の試合ID → 件数（その間は、確定審判を書き込まない）
   const lockedColumnRef = useRef(false); // DBに確定審判の列があることを、取得したデータで確認できたか
   // 試合を待機に戻すときに、一緒に消す記録。別々に書き込むと、片方だけ失敗したときや、他の端末が試合中にした直後に残るため、
   // 待機に戻す書き込みと同時に消す（列が無いDBでは、書き込み全体が失敗しないよう確定審判は含めない）
@@ -1308,6 +1322,13 @@ export default function App() {
 
     return null;
   };
+
+  // 同じコートに2つ以上の（終了していない）試合があり、コートのカードに表示されていない試合。通信の失敗などで残った場合の備え
+  const getHiddenCourtMatches = () => matches.filter(m => {
+    if (m.courtNumber === null || !['calling', 'recepted', 'in_progress'].includes(m.status)) return false;
+    const shown = getActiveMatchForCourt(m.courtNumber);
+    return !!shown && shown.id !== m.id;
+  });
 
   // ignoreMatchIdは、コート間を移動しようとしている試合自身（現在のコートでの占有を、移動先の判定に持ち込まないため）
   const getAllOccupiedRefereeIds = (currentCourtNum, extraOccupiedIds, ignoreMatchId = null) => {
@@ -2019,10 +2040,10 @@ export default function App() {
     const writes = [];
     Object.entries(lockedReferees).forEach(([id, obj]) => {
       const json = JSON.stringify(obj);
-      if (synced[id] !== json) writes.push({ id, obj, json });
+      if (synced[id] !== json && !movingMatchIdsRef.current.has(id)) writes.push({ id, obj, json });
     });
     Object.keys(synced).forEach(id => {
-      if (!(id in lockedReferees)) writes.push({ id, obj: null, json: null });
+      if (!(id in lockedReferees) && !movingMatchIdsRef.current.has(id)) writes.push({ id, obj: null, json: null });
     });
     if (writes.length === 0) return;
     // 書き込み前に同期済みとして記録し、同じ内容を何度も書かないようにする（失敗したら戻す）
@@ -3368,6 +3389,30 @@ export default function App() {
     await moveEntryToGroup(entryId, targetGroup);
   };
 
+  // コートへの配置を、操作した順に1件ずつDBへ反映するための待ち行列
+  const courtMoveQueueRef = useRef(Promise.resolve());
+  // コートへ置く前に、DBの最新の状態で置けるかを確かめる。2台が同時に同じコートへ置くと、片方の試合が画面に出なくなるため。
+  // knownIds＝この端末が押し出すつもりの（コール前の）試合。置けない場合は理由、置けるならreasonがnull
+  const checkCourtAvailable = async (targetMatch, courtNum, knownIds) => {
+    const [onCourt, target] = await Promise.all([
+      supabase.from('matches').select('id,status').eq('court_number', courtNum),
+      supabase.from('matches').select('*').eq('id', targetMatch.id).maybeSingle()
+    ]);
+    if (onCourt.error || target.error) return { reason: '現在のコートの状況を確認できませんでした。通信状況を確認して、もう一度配置してください。' };
+    const row = target.data;
+    if (!row) return { reason: 'この試合は、他の端末で削除されています。' };
+    const sameCourt = row.court_number == null ? targetMatch.courtNumber == null : Number(row.court_number) === Number(targetMatch.courtNumber);
+    if (!sameCourt || row.status !== targetMatch.status) return { row, reason: 'この試合は、他の端末で既に配置または進行されています。' };
+    const occupied = (onCourt.data || []).some(m => m.id !== targetMatch.id && m.status !== 'completed' && !(knownIds.includes(m.id) && m.status === 'calling'));
+    if (occupied) return { row, reason: `第${courtNum}コートには、他の端末で別の試合が配置されています。` };
+    return { row, reason: null };
+  };
+  const showCourtConflict = (reason) => {
+    setDialog({ title: "コートへ配置できません", message: `${reason}最新の状態を表示します。`, onClose: () => setDialog(null) });
+    fetchEntries();
+    fetchMatches();
+  };
+
   const moveMatchToCourt = async (matchId, courtNum) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
@@ -3523,7 +3568,49 @@ export default function App() {
         });
       }
 
-      if (isSupabaseConfigured) {
+      if (isSupabaseConfigured && courtNum !== null) {
+        const moving = movingMatchIdsRef.current;
+        const movingIds = [matchId, ...displacedIds];
+        movingIds.forEach(id => moving.set(id, (moving.get(id) || 0) + 1));
+        const finishMoving = () => {
+          movingIds.forEach(id => { if (moving.get(id) > 1) moving.set(id, moving.get(id) - 1); else moving.delete(id); });
+          setLockedReferees(prev => ({ ...prev })); // 見送っていた確定審判の書き込みを行う
+        };
+        const turn = courtMoveQueueRef.current.then(async () => {
+          await waitForMatchWrites();
+          const check = await checkCourtAvailable(targetMatch, courtNum, displacedIds);
+          if (check.reason) {
+            // 画面を、配置する前の状態に戻す（確定審判も、DBにある内容・押し出す前の内容に戻す）
+            const restored = matches.filter(m => m.id === matchId || displacedIds.includes(m.id) || displacedCompleted.includes(m.id));
+            setMatches(prev => prev.map(m => restored.find(r => r.id === m.id) || m));
+            setLockedReferees(prev => {
+              const next = { ...prev };
+              if (check.row && check.row.court_number != null && check.row.locked_referee) next[matchId] = check.row.locked_referee;
+              else delete next[matchId];
+              displacedIds.forEach(id => { if (lockedReferees[id]) next[id] = lockedReferees[id]; });
+              return next;
+            });
+            showCourtConflict(check.reason);
+            return;
+          }
+          await saveMove();
+          // 確かめてから書き込むまでの間に、他の端末も同じコートへ置いた場合は、後から気づいた側が待機に戻す
+          const { data: after, error: afterError } = await supabase.from('matches').select('id,status').eq('court_number', courtNum);
+          if (afterError || !(after || []).some(m => m.id !== matchId && m.status !== 'completed') || !after.some(m => m.id === matchId && m.status === 'calling')) return;
+          await supabase.from('matches').update({ court_number: null, status: 'waiting', ...getWaitingClearColumns() }).eq('id', matchId).eq('status', 'calling');
+          setMatches(prev => prev.map(m => m.id === matchId ? { ...m, courtNumber: null, status: 'waiting', inProgressAt: null, manualReferee: null } : m));
+          setLockedReferees(prev => {
+            const next = { ...prev };
+            delete next[matchId];
+            return next;
+          });
+          showCourtConflict(`第${courtNum}コートへ、他の端末が同時に別の試合を配置したため、この試合は待機に戻しました。`);
+        });
+        courtMoveQueueRef.current = turn.catch(() => {}).then(finishMoving);
+        await turn;
+      }
+
+      async function saveMove() {
         // 最優先でこの試合自身の割当を反映する。後片付け（押し出された試合の解除）が
         // 何らかの理由で失敗しても、肝心の割当だけは反映されない…という事態を避けるため
         await supabase.from('matches').update({
@@ -3533,8 +3620,8 @@ export default function App() {
         }).eq('id', matchId);
 
         try {
-          if (courtNum !== null && currentActiveOnCourt && currentActiveOnCourt.status !== 'completed') {
-            await supabase.from('matches').update({ court_number: null, status: 'waiting', ...getWaitingClearColumns() }).eq('id', currentActiveOnCourt.id);
+          for (const id of displacedIds) {
+            await supabase.from('matches').update({ court_number: null, status: 'waiting', ...getWaitingClearColumns() }).eq('id', id).eq('status', 'calling');
           }
           for (const id of displacedCompleted) {
             await supabase.from('matches').update({ court_number: null }).eq('id', id);
@@ -5476,7 +5563,8 @@ export default function App() {
     if (courtNum === null && releasedCourt !== null) {
       const candidateId = displacedCourtMatch[releasedCourt];
       const candidate = candidateId ? updated.find(m => m.id === candidateId) : null;
-      if (candidate && candidate.courtNumber === null && candidate.status === 'completed') {
+      const hasOtherActive = updated.some(m => Number(m.courtNumber) === Number(releasedCourt) && m.courtNumber !== null && m.status !== 'completed');
+      if (candidate && candidate.courtNumber === null && candidate.status === 'completed' && !hasOtherActive) {
         restoredMatchId = candidateId;
         updated = updated.map(m => m.id === candidateId ? { ...m, courtNumber: releasedCourt } : m);
       }
@@ -8928,6 +9016,13 @@ export default function App() {
                     <button onClick={() => setTapMoveSelection(null)} className="text-xs bg-white border border-indigo-300 px-2 py-1 rounded shadow-xs">キャンセル</button>
                  </div>
                )}
+
+               {getHiddenCourtMatches().map(m => (
+                 <div key={`hidden-${m.id}`} className="mb-4 bg-red-50 border border-red-300 text-red-800 px-4 py-2.5 rounded-lg text-sm font-bold flex items-center justify-between gap-3 flex-wrap">
+                    <span>⚠️ 第{m.courtNumber}コートに試合が重なっています：{m.cls} {typeof m.matchNo === 'number' ? `第${m.matchNo}試合 ` : ''}{getTeamNameWithClub(m.team1Id)} 対 {getTeamNameWithClub(m.team2Id)}（コートに表示されていません）</span>
+                    <button onClick={() => handleAssignCourt(m.id, null)} className="text-xs bg-white border border-red-300 px-2 py-1 rounded shadow-xs">この試合を待機に戻す</button>
+                 </div>
+               ))}
 
                {/* 広い画面（3列表示）では、コート配置状況を画面上部に固定する。下の優先対戦リストをスクロールしても、
                    コートが見えたままになる。画面の高さに収まらない場合は、この枠の中でスクロールする（下に240px分の余地を残す） */}

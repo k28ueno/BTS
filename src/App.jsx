@@ -5155,6 +5155,12 @@ export default function App() {
   // インポートされた行は常にすべて新規エントリーとして追加する。既存エントリーを
   // 更新したい場合はエントリー管理の「編集」から個別に行う
   // 実際の反映はその次の確認ダイアログでの承認後（applyImportedEntries）に行う
+  // 同じ組かどうかを比べるための文字列（クラスと2人の氏名。空白・全角半角の違いと、2人の順番の違いは無視する）
+  const getPairKey = (cls, name1, name2) => {
+    const norm = (t) => String(t || '').normalize('NFKC').replace(/\s+/g, '');
+    return JSON.stringify([norm(cls), ...[norm(name1), norm(name2)].sort()]);
+  };
+
   const proceedImportWithMapping = () => {
     const { rows, columnMap } = importMapping;
     setImportMapping(null);
@@ -5163,6 +5169,9 @@ export default function App() {
 
     const errors = [];
     const toCreate = [];
+    // 登録済みの組と、ファイルの中で重複している組は取り込まない（同じファイルを2回取り込んでも重複しないようにする）
+    const registeredKeys = new Set(entries.map(ent => getPairKey(ent.cls, ent.p1Name, ent.p2Name)));
+    const fileKeys = new Set();
 
     rows.forEach((row, idx) => {
       const rowNum = idx + 2; // 1行目は見出し行のため
@@ -5179,6 +5188,12 @@ export default function App() {
       }
       if (!p1LastName || !p1FirstName || !p2LastName || !p2FirstName) {
         errors.push(`${rowNum}行目: 選手の氏名（姓・名）が不足しています`);
+        return;
+      }
+
+      const pairKey = getPairKey(cls, `${p1LastName}${p1FirstName}`, `${p2LastName}${p2FirstName}`);
+      if (registeredKeys.has(pairKey) || fileKeys.has(pairKey)) {
+        errors.push(`${rowNum}行目: ${p1LastName}${p1FirstName}・${p2LastName}${p2FirstName}（${cls}）は、${registeredKeys.has(pairKey) ? '既に登録されています' : 'ファイルの中で重複しています'}`);
         return;
       }
 
@@ -5205,6 +5220,7 @@ export default function App() {
         checkedIn: false // 受付済はインポート対象外。実際の受付処理は当日「受付処理」画面から行う
       };
 
+      fileKeys.add(pairKey);
       const password = Math.floor(1000 + Math.random() * 9000).toString();
       toCreate.push({ ...record, password });
     });
@@ -5250,9 +5266,22 @@ export default function App() {
 
     let currentMaxId = entries.reduce((max, ent) => Math.max(max, parseInt(ent.id, 10) || 0), 0);
     const createdEntries = [];
+    let skippedCount = 0; // 確認している間に、他の端末などで登録された組
+    let isStopped = false; // 保存に失敗したため、途中で止めた
+    const registeredKeys = new Set();
+    if (isSupabaseConfigured) {
+      const { data: rows, error } = await supabase.from('entries').select('cls,p1name,p2name');
+      if (error || !rows) {
+        setLoading(false);
+        setDialog({ title: "インポートできません", message: "登録済みのエントリーを確認できなかったため、インポートを中止しました（1件も追加していません）。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+        return;
+      }
+      rows.forEach(r => registeredKeys.add(getPairKey(r.cls, r.p1name, r.p2name)));
+    }
     for (const rec of toCreate) {
       const p1Name = `${rec.p1LastName}${rec.p1FirstName}`;
       const p2Name = `${rec.p2LastName}${rec.p2FirstName}`;
+      if (registeredKeys.has(getPairKey(rec.cls, p1Name, p2Name))) { skippedCount += 1; continue; }
       let newId;
       if (isSupabaseConfigured) {
         let succeeded = false;
@@ -5275,6 +5304,8 @@ export default function App() {
           if (!error) { succeeded = true; currentMaxId += 1; }
           else if (error.code !== '23505') break;
         }
+        // 保存できなかった組を画面に追加しない。続けても失敗する見込みが高いため、ここで止める
+        if (!succeeded) { isStopped = true; break; }
       } else {
         currentMaxId += 1;
         newId = currentMaxId.toString().padStart(4, '0');
@@ -5292,10 +5323,17 @@ export default function App() {
       });
     }
 
-    setEntries(prev => [...prev, ...createdEntries]);
+    setEntries(prev => [...prev, ...createdEntries.filter(c => !prev.some(e => e.id === c.id))]);
 
     setLoading(false);
-    setDialog({ title: "インポート完了", message: `新規エントリー ${toCreate.length}件を追加しました。`, onClose: () => setDialog(null) });
+    const skippedText = skippedCount > 0 ? `（既に登録されていた${skippedCount}件は追加していません）` : '';
+    const restCount = toCreate.length - createdEntries.length - skippedCount;
+    setDialog(isStopped ? {
+      title: "インポートを途中で中止しました",
+      message: `保存に失敗したため、途中で中止しました。${createdEntries.length}件を追加し、${restCount}件は追加していません${skippedText}。通信状況を確認して、同じファイルをもう一度取り込んでください（追加済みの組は、重複して登録されません）。`,
+      onClose: () => setDialog(null)
+    } : { title: "インポート完了", message: `新規エントリー ${createdEntries.length}件を追加しました${skippedText}。`, onClose: () => setDialog(null) });
+    if (isStopped) fetchEntries();
   };
 
   // エントリー削除時の対戦カードの扱いを判定する。まだ試合が始まっていない（予選の待機中だけの）対戦カードは

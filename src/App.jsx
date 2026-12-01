@@ -929,6 +929,10 @@ export default function App() {
   const readFailureCountRef = useRef(0);
   const lastResyncRef = useRef(0);
   const lockedSyncRef = useRef({}); // 試合ID → DBと同期済みの確定審判（JSON文字列）。差分だけを書き込むために保持する
+  const lockedColumnRef = useRef(false); // DBに確定審判の列があることを、取得したデータで確認できたか
+  // 試合を待機に戻すときに、一緒に消す記録。別々に書き込むと、片方だけ失敗したときや、他の端末が試合中にした直後に残るため、
+  // 待機に戻す書き込みと同時に消す（列が無いDBでは、書き込み全体が失敗しないよう確定審判は含めない）
+  const getWaitingClearColumns = () => ({ in_progress_at: null, manual_referee: null, ...(lockedColumnRef.current ? { locked_referee: null } : {}) });
   const lockedSyncDisabledRef = useRef(false); // DBに保存用の列が無い場合に書き込みを止める
   const matchesRef = useRef([]);
   const broadcastTablesRef = useRef(new Set()); // 他の端末へ「更新した」と知らせる予定のテーブル
@@ -2348,6 +2352,7 @@ export default function App() {
           // 確定した審判はDBに保存されたものを正とする（端末ごとに別々に計算して表示がずれるのを防ぐ）。
           // 保存用の列がまだ無い場合（locked_refereeが返ってこない場合）は、従来どおり端末内の計算にとどめる
           if (data.length > 0 && 'locked_referee' in data[0]) {
+            lockedColumnRef.current = true;
             setLockedReferees(prev => {
               const next = { ...prev };
               let changed = false;
@@ -3472,7 +3477,7 @@ export default function App() {
             return { ...m, courtNumber: null };
           }
           displacedIds.push(m.id);
-          return { ...m, courtNumber: null, status: 'waiting', manualReferee: null };
+          return { ...m, courtNumber: null, status: 'waiting', inProgressAt: null, manualReferee: null };
         }
         if (m.id === matchId) {
           const isScored = isMatchScored(m);
@@ -3529,7 +3534,7 @@ export default function App() {
 
         try {
           if (courtNum !== null && currentActiveOnCourt && currentActiveOnCourt.status !== 'completed') {
-            await supabase.from('matches').update({ court_number: null, status: 'waiting', manual_referee: null }).eq('id', currentActiveOnCourt.id);
+            await supabase.from('matches').update({ court_number: null, status: 'waiting', ...getWaitingClearColumns() }).eq('id', currentActiveOnCourt.id);
           }
           for (const id of displacedCompleted) {
             await supabase.from('matches').update({ court_number: null }).eq('id', id);
@@ -5449,7 +5454,7 @@ export default function App() {
     let updated = matches.map(m => {
       if (m.courtNumber === courtNum && courtNum !== null) {
         if (m.id === matchId) return { ...m, courtNumber: courtNum, status: isMatchScored(m) ? 'completed' : 'calling' };
-        return { ...m, courtNumber: null, status: isMatchScored(m) ? 'completed' : 'waiting', ...(isMatchScored(m) ? {} : { manualReferee: null }) };
+        return { ...m, courtNumber: null, status: isMatchScored(m) ? 'completed' : 'waiting', ...(isMatchScored(m) ? {} : { inProgressAt: null, manualReferee: null }) };
       }
       if (m.id === matchId) {
         const isScored = isMatchScored(m);
@@ -5459,7 +5464,7 @@ export default function App() {
           ...m,
           courtNumber: courtNum,
           status: courtNum ? (isScored ? 'completed' : 'calling') : (isScored ? 'completed' : 'waiting'),
-          ...(courtNum === null ? { manualReferee: null } : {})
+          ...(courtNum === null ? { manualReferee: null, ...(isScored ? {} : { inProgressAt: null }) } : {})
         };
       }
       return m;
@@ -5503,13 +5508,13 @@ export default function App() {
       await supabase.from('matches').update({
         court_number: courtNum,
         status: courtNum ? (isScored ? 'completed' : 'calling') : (isScored ? 'completed' : 'waiting'),
-        ...(courtNum === null ? { manual_referee: null } : {})
+        ...(courtNum !== null ? {} : isScored ? { manual_referee: null } : getWaitingClearColumns())
       }).eq('id', matchId);
 
       try {
         if (courtNum !== null) {
           // スコア確定済（completed）の試合はDB上でも待機状態に巻き戻さない
-          await supabase.from('matches').update({ court_number: null, status: 'waiting', manual_referee: null }).eq('court_number', courtNum).neq('status', 'completed').neq('id', matchId);
+          await supabase.from('matches').update({ court_number: null, status: 'waiting', ...getWaitingClearColumns() }).eq('court_number', courtNum).neq('status', 'completed').neq('id', matchId);
         }
         if (restoredMatchId) {
           await supabase.from('matches').update({ court_number: releasedCourt }).eq('id', restoredMatchId);
@@ -5798,7 +5803,7 @@ export default function App() {
         forfeit_winner_id: null,
         completed_at: null,
         status: newStatus,
-        ...(isBackToWaiting ? { in_progress_at: null, manual_referee: null } : {})
+        ...(isBackToWaiting ? getWaitingClearColumns() : {})
       }).eq('id', matchId);
       if (error) {
         setScoreModal(null);

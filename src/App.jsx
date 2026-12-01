@@ -345,6 +345,7 @@ const fetchAdminPasswordHash = async () => {
 };
 
 // 管理者ログインの排他制御・自動ログオフに関する定数
+const SETTINGS_RETRY_MS = 5000; // 起動時に大会の設定を読み込めなかったときの、再試行の間隔
 const ADMIN_HEARTBEAT_MS = 15000; // ロックを維持するための生存確認間隔
 // 参加費の標準の区分。名前の変更・削除はできない（エントリーに区分が未設定の場合の既定値や、金額が見つからない場合の
 // 既定の金額の判定に使うため）。ほかの区分（例：親子ペア）は、マスタ設定で追加・削除できる
@@ -799,6 +800,8 @@ export default function App() {
   const [dialog, setDialog] = useState(null);
   const [callAnnouncement, setCallAnnouncement] = useState(null); // コールボタン押下時のアナウンス文言ダイアログ { match, courtNum }
   const [loading, setLoading] = useState(true);
+  // 起動時に大会の設定を読み込めず、再試行している。読み込めるまでは、初期値のまま操作・保存されないよう画面を開かない
+  const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
 
   const [config, setConfig] = useState({
     title: '2026年 紀北町体育協会長杯 バドミントン大会',
@@ -1923,14 +1926,23 @@ export default function App() {
   }, [simTimeMode]);
 
   useEffect(() => {
+    let cancelled = false;
     const initializeData = async () => {
       setLoading(true);
-      await fetchSettings();
+      while (!(await fetchSettings())) {
+        if (cancelled) return;
+        setSettingsLoadFailed(true);
+        await new Promise(resolve => setTimeout(resolve, SETTINGS_RETRY_MS));
+        if (cancelled) return;
+      }
+      if (cancelled) return;
+      setSettingsLoadFailed(false);
       await fetchEntries();
       await fetchMatches();
-      setLoading(false);
+      if (!cancelled) setLoading(false);
     };
     initializeData();
+    return () => { cancelled = true; };
   }, []);
 
   // 複数端末で別々のコートを操作していても表示がズレないよう、エントリー・試合状況を定期的にバックグラウンド再取得する
@@ -2177,64 +2189,67 @@ export default function App() {
 
   // background=trueは、参加者の画面が表示中の状態（選択中のクラスや入力途中のフォーム）を保ったまま、
   // 設定（お知らせ・日程・ルールなど）だけを最新にする
+  // 返り値：読み込めたらtrue（DBに接続していない場合は、初期値で動作するためtrue）
   const fetchSettings = async (background = false) => {
-    if (isSupabaseConfigured) {
-      try {
-        const { data, error } = await supabase.from('settings').select(SETTINGS_COLUMNS).eq('id', 1).maybeSingle();
-        if (data && !error) {
-          const loadedConfig = {
-            title: data.title,
-            date: data.date,
-            timeOpen: data.timeopen,
-            timeReception: data.timereception,
-            timeStart: data.timestart,
-            venue: data.venue,
-            entryStartDate: data.entrystartdate || '',
-            deadline: data.deadline,
-            notes: data.notes,
-            announcement: data.announcement || '',
-            contactPhone: data.contactphone || '',
-            orgName: data.orgname || '紀北町体育協会',
-            chiefName: data.chiefname || '',
-            sealImageUrl: data.sealimageurl || '',
-            certTemplate: data.certtemplate || 'simple',
-            certFont: data.certfont || 'gothic',
-            sponsors: data.sponsors || [],
-            classes: data.classes || ['1部', '2部', '3部', '4部'],
-            courts: data.courts || 8,
-            mainCourts: data.maincourts || {},
-            fees: data.fees || { '一般': 4000, '高校生まで': 2000 },
-            ...parseAdvancement(data.advancementcondition),
-            avgGameDuration: data.avgmatchduration || 15,
-            lunchBreakStart: data.lunchbreakstart || '',
-            lunchBreakEnd: data.lunchbreakend || '',
-            adminIdleTimeoutMinutes: data.adminidletimeoutminutes ?? DEFAULT_ADMIN_IDLE_TIMEOUT_MINUTES, // 0は「ログオフしない」
-            matchRules: data.matchrules || {}
-          };
-          setConfig(loadedConfig);
-          if (background) {
-            const firstClass = loadedConfig.classes && loadedConfig.classes[0];
-            if (firstClass) {
-              setSelectedClass(prev => (loadedConfig.classes.includes(prev) ? prev : firstClass));
-              setEntryForm(prev => (loadedConfig.classes.includes(prev.cls) ? prev : { ...prev, cls: firstClass }));
-            }
-            return;
+    if (!isSupabaseConfigured) return true;
+    try {
+      const { data, error } = await supabase.from('settings').select(SETTINGS_COLUMNS).eq('id', 1).maybeSingle();
+      if (data && !error) {
+        const loadedConfig = {
+          title: data.title,
+          date: data.date,
+          timeOpen: data.timeopen,
+          timeReception: data.timereception,
+          timeStart: data.timestart,
+          venue: data.venue,
+          entryStartDate: data.entrystartdate || '',
+          deadline: data.deadline,
+          notes: data.notes,
+          announcement: data.announcement || '',
+          contactPhone: data.contactphone || '',
+          orgName: data.orgname || '紀北町体育協会',
+          chiefName: data.chiefname || '',
+          sealImageUrl: data.sealimageurl || '',
+          certTemplate: data.certtemplate || 'simple',
+          certFont: data.certfont || 'gothic',
+          sponsors: data.sponsors || [],
+          classes: data.classes || ['1部', '2部', '3部', '4部'],
+          courts: data.courts || 8,
+          mainCourts: data.maincourts || {},
+          fees: data.fees || { '一般': 4000, '高校生まで': 2000 },
+          ...parseAdvancement(data.advancementcondition),
+          avgGameDuration: data.avgmatchduration || 15,
+          lunchBreakStart: data.lunchbreakstart || '',
+          lunchBreakEnd: data.lunchbreakend || '',
+          adminIdleTimeoutMinutes: data.adminidletimeoutminutes ?? DEFAULT_ADMIN_IDLE_TIMEOUT_MINUTES, // 0は「ログオフしない」
+          matchRules: data.matchrules || {}
+        };
+        setConfig(loadedConfig);
+        if (background) {
+          const firstClass = loadedConfig.classes && loadedConfig.classes[0];
+          if (firstClass) {
+            setSelectedClass(prev => (loadedConfig.classes.includes(prev) ? prev : firstClass));
+            setEntryForm(prev => (loadedConfig.classes.includes(prev.cls) ? prev : { ...prev, cls: firstClass }));
           }
-          setClassRows(loadedConfig.classes.map(parseClassSuffix));
-          setSponsorsText(loadedConfig.sponsors.join(','));
-          const defaultTime = formatHHMM(loadedConfig.timeStart);
-          setSimCurrentTime(defaultTime);
-
-          if(loadedConfig.classes && loadedConfig.classes.length > 0) {
-             setSelectedClass(loadedConfig.classes[0]);
-             setDrawClass(loadedConfig.classes[0]);
-             setEntryForm(prev => ({...prev, cls: loadedConfig.classes[0]}));
-          }
+          return true;
         }
-      } catch (err) {
-        console.error("Settings fetch error:", err);
+        setClassRows(loadedConfig.classes.map(parseClassSuffix));
+        setSponsorsText(loadedConfig.sponsors.join(','));
+        const defaultTime = formatHHMM(loadedConfig.timeStart);
+        setSimCurrentTime(defaultTime);
+
+        if(loadedConfig.classes && loadedConfig.classes.length > 0) {
+           setSelectedClass(loadedConfig.classes[0]);
+           setDrawClass(loadedConfig.classes[0]);
+           setEntryForm(prev => ({...prev, cls: loadedConfig.classes[0]}));
+        }
+        return true;
       }
+      console.error("Settings fetch error:", error || '設定の行（id=1）がありません');
+    } catch (err) {
+      console.error("Settings fetch error:", err);
     }
+    return false;
   };
 
   // 定期取得の成否を記録する。続けて3回（約45秒）失敗したら「通信できません」と表示し、成功したら解除する
@@ -2556,8 +2571,13 @@ export default function App() {
     if (isSupabaseConfigured) {
       // 出場クラス名を変更した場合、既存のエントリー・試合に保存済みの cls が
       // 旧クラス名のまま残ってしまうため、同じ並び順の項目を「改名」とみなして追従させる
-      const { data: prevSettings } = await supabase.from('settings').select('classes').eq('id', 1).single();
-      const oldClasses = prevSettings?.classes || [];
+      const { data: prevSettings, error: prevError } = await supabase.from('settings').select('classes').eq('id', 1).maybeSingle();
+      // 保存済みのクラスを確認できないまま保存すると、エントリーのクラス名が追従できなくなるため、中止する
+      if (prevError || !prevSettings) {
+        setDialog({ title: "設定を保存できません", message: "現在の設定を確認できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+        return;
+      }
+      const oldClasses = prevSettings.classes || [];
       const renameMap = planClassRename(oldClasses, config.classes);
       // 改名ではなく一覧から無くなるクラスに、エントリーや試合が残っている場合は保存しない（画面に表示されなくなるため）
       const renamedNames = new Set(renameMap.map(([oldName]) => oldName));
@@ -9681,7 +9701,7 @@ export default function App() {
                       ['本番データに影響せず練習・動作確認がしたい（テストDB）', 'データ管理の一番上にある「データベースの切替（本番 / テスト）」で「テストDBに切り替える」を押すと、この端末だけテスト用データベースに切り替わります（他の端末や公開サイトの利用者は本番のままです）。接続中は画面上部に赤い帯が表示され、「本番DBに戻す」で戻せます。テストDBでは、エントリー登録・テストデータ生成・全データ削除・ドロー・試合進行などを本番に影響なく試せます。マスタ設定も本番とは別に保存されます。切替の際は画面が再読み込みされ、管理者ログインが外れます（管理者パスワードは本番と共通です）。初回のみ、テスト用テーブルを作るSQLをSupabaseで実行する必要があります（未実行の場合は、切替時にSQLが表示されます）。'],
                       ['今サイトにアクセスしている人数を知りたい', '管理者ログイン中は、画面上部のヘッダーに「👥 アクセス中 〇台」と表示されます（参加者の画面には表示されません）。サイトを開いている端末（タブ）の数で、同じ人が複数のタブを開けば複数と数えます。画面を閉じた端末は、数秒〜数分で数から外れます。スマホは接続が切れやすいため、実際より少なめに出ることがあります。数字にマウスを合わせると、そのうち管理者画面を開いている台数がわかります。テストDBに切り替えている端末は、本番とは別に数えられます。'],
                       ['エントリーを削除したい（対戦カードを作成した後・当日の欠場）', 'エントリー管理の「削除」で、予選の対戦カードがまだ待機中（コート未配置・結果なし）の組は、作成済みの対戦カードも一緒に削除されます（他の組の対戦カードや結果には影響しません）。既に試合が始まっている・結果が入力済み・決勝トーナメントの対戦カードに含まれる組は削除できません。その場合は、「コート進行・スコア」のスコア入力で「棄権」を選ぶと、相手の不戦勝として記録されます。'],
-                      ['画面の上にオレンジ色の警告が出た（保存できませんでした／サーバーと通信できません）', '「〇〇をサーバーに保存できませんでした」は、直前の操作がサーバーに保存されなかったことを示します。画面は自動的にサーバーの最新の状態に戻るので、表示を確認して、同じ操作をやり直してください（繰り返し出る場合は、会場のネット接続を確認してください。「閉じる」を押すまで表示が残ります）。「サーバーと通信できません」は、約45秒続けて最新の状態を取得できなかったときに出る警告で、その間の操作は保存されません。通信が戻ると自動で消えます。大会中にこの警告が続く場合は、紙のスコアシートでの運用に切り替え、復旧後に入力してください。'],
+                      ['画面の上にオレンジ色の警告が出た（保存できませんでした／サーバーと通信できません）', '「〇〇をサーバーに保存できませんでした」は、直前の操作がサーバーに保存されなかったことを示します。画面は自動的にサーバーの最新の状態に戻るので、表示を確認して、同じ操作をやり直してください（繰り返し出る場合は、会場のネット接続を確認してください。「閉じる」を押すまで表示が残ります）。起動時に「大会の設定を読み込めません」と出た場合は、誤った設定のまま操作されないよう、読み込めるまで画面を開きません（5秒ごとに自動で再試行します）。「サーバーと通信できません」は、約45秒続けて最新の状態を取得できなかったときに出る警告で、その間の操作は保存されません。通信が戻ると自動で消えます。大会中にこの警告が続く場合は、紙のスコアシートでの運用に切り替え、復旧後に入力してください。'],
                       ['審判の表示が端末ごとに違う／参加者の画面の更新が遅い', '確定した審判は、matchesテーブルの「locked_referee」列に保存され、全端末で同じ表示になります。初めて使うときは、Supabaseの SQL Editor で、表示されるSQL（ALTER TABLE matches ADD COLUMN IF NOT EXISTS locked_referee jsonb; など）を一度だけ実行してください。実行するまでは、審判の表示が端末ごとにずれることがあります（管理者が最初に試合をコートへ配置したときに、案内が表示されます）。データを更新すると、他の端末へすぐ通知され、数秒で表示が更新されます（通知が届かない場合でも、15秒ごとの自動取得で更新されます）。お知らせなどの設定は、参加者の画面で約1分ごとに更新されます。なお、通信量（無料プランの転送量）を抑えるため、更新の通知を受け取れている間は自動取得を30秒ごとに減らし、画面が見えていない（別のタブ・画面オフ）間は取得を止めます（表示に戻ると、すぐ最新になります）。'],
                       ['エントリーの受付期間（受付開始日・申込締切）が正しく効かない／警告が出た', 'マスタ設定の「開催日」「エントリー受付開始日」「申込締切」は、日付の選択欄から選んでください（年も一緒に保存されるため、大会が1月で締切が12月のように年をまたぐ場合も正しく判定されます）。日付として読み取れない値になっている場合や、申込締切が大会日より後、受付開始日が申込締切より後の場合は、設定欄の下に黄色い警告が出ます。読み取れない日付は、受付期間の制限が効かず、期限後も登録内容の修正・取消ができてしまうため、警告が出たら選び直してください。なお、過去に「11月27日(金)」のように年なしで保存した設定も、大会日を基準に年を補って判定します。'],
                       ['コートに置いた試合を、別のコートへ移したい', 'まだコール前（「コール」ボタンが出ている状態）の試合は、コートのカードをドラッグして、別のコートへドロップすると移動できます。移動先のコートで、審判が決め直されます（前のコートで決めた審判や、手動で変えた審判は引き継ぎません）。移動先に、まだ試合が始まっていない別の試合がある場合、その試合は待機中の一覧に戻ります。コール済み・試合中・試合済の試合は、移動できません（コール済み・試合中の試合は、「戻る」で前の状態に戻してから移してください）。'],
@@ -9706,6 +9726,19 @@ export default function App() {
     </div>
   );
 
+  if (loading && settingsLoadFailed) return (
+    <div className="min-h-screen flex items-center justify-center p-6 bg-gray-50">
+      <div className="max-w-md bg-white border-2 border-orange-300 rounded-xl shadow p-6 text-center space-y-4">
+        <div className="text-lg font-bold text-orange-700">⚠️ 大会の設定を読み込めません</div>
+        <p className="text-sm text-gray-600 leading-relaxed">通信状況を確認してください。{SETTINGS_RETRY_MS / 1000}秒ごとに自動で再試行しています。読み込めるまで、画面は開きません（誤った設定のまま操作されるのを防ぐためです）。</p>
+        <div className="flex flex-wrap justify-center gap-2">
+          <button type="button" onClick={() => window.location.reload()} className="bg-[#2c5f4e] hover:bg-[#1f4236] text-white font-bold px-5 py-2 rounded-lg">再読み込み</button>
+          {isTestDb && <button type="button" onClick={() => applyDbMode(false)} className="bg-red-600 hover:bg-red-700 text-white font-bold px-5 py-2 rounded-lg">本番DBに戻す</button>}
+        </div>
+        {isTestDb && <p className="text-xs text-red-600 font-bold">テストDBに接続しています</p>}
+      </div>
+    </div>
+  );
   if (loading) return <div className="min-h-screen flex items-center justify-center font-bold text-xl text-gray-500">データを読み込み中...</div>;
 
   return (

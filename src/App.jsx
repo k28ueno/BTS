@@ -1691,11 +1691,12 @@ export default function App() {
 
       // 決勝トーナメント1回戦は、上のプールが必ず空になる（まだ誰も決勝トーナメントで
       // 敗退していないため）。この場合に限り、2試合ずつ組になる「相方の1回戦」の両ペアを
-      // 審判候補として補う。相方の試合が既に始まっていればoccupied判定で自然に除外され、
+      // 審判候補として補う。相方の試合が既に始まっている・終わっている場合は補わず、
       // 本部スタッフにフォールバックする
       if (pool.length < 2) {
         const partnerMatch = getRound1PartnerMatch(m.cls, m.id);
-        if (partnerMatch) {
+        // 相方の試合が始まった後は、勝った組がまだ勝ち残っているため、候補にしない（負けた組は、上の敗退ペアに含まれる）
+        if (partnerMatch && partnerMatch.status === 'waiting') {
           const partnerCandidates = [partnerMatch.team1Id, partnerMatch.team2Id]
             .map(id => entries.find(e => String(e.id) === String(id)))
             .filter(Boolean)

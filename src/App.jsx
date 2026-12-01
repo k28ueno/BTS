@@ -10770,6 +10770,13 @@ export default function App() {
                     {groupLetters.map(group => {
                       const groupEntries = entries.filter(e => e.cls === cls && e.group === group);
                       const groupMatches = matches.filter(m => m.cls === cls && m.group === group);
+                      // 順位は、グループの全試合が終わってから載せる（終わるまでは空欄）。抽選などが済んでいない同着は「同着」と載せる
+                      const isGroupDone = groupMatches.length > 0 && groupMatches.every(m => m.status === 'completed');
+                      const rankTextById = {};
+                      if (withStandings && isGroupDone) {
+                        getGroupStandings(cls, group).forEach((st, idx) => { rankTextById[st.id] = String(idx + 1); });
+                        getTieClusters(cls, group).filter(c => !c.resolved).forEach(c => c.members.forEach(m => { rankTextById[m.id] = '同着'; }));
+                      }
                       return (
                         <div key={`print-group-${group}`} style={{ breakInside: 'avoid' }}>
                           <h2 className="font-bold text-base mb-1 border-l-4 border-black pl-2">グループ {group}</h2>
@@ -10795,7 +10802,7 @@ export default function App() {
                                   if (i === j) return <td key={`ptd-${j}`} className="border border-black p-1 bg-gray-300">　</td>;
                                   const match = groupMatches.find(m => (m.team1Id === ent.id && m.team2Id === opp.id) || (m.team1Id === opp.id && m.team2Id === ent.id));
                                   if (!match) return <td key={`ptd-${j}`} className="border border-black p-1">　</td>;
-                                  if (match.status === 'completed') {
+                                  if (withStandings && match.status === 'completed') {
                                     const result = getMatchResult(match);
                                     if (result) { if (String(result.winnerId) === String(ent.id)) wins++; else losses++; }
                                     return <td key={`ptd-${j}`} className="border border-black p-1 font-bold whitespace-nowrap">{getGameWinLossText(match, ent.id)}</td>;
@@ -10810,7 +10817,7 @@ export default function App() {
                                     </td>
                                     {cells}
                                     {withStandings && <td className="border border-black p-1 font-bold whitespace-nowrap">{wins}勝{losses}敗</td>}
-                                    {withStandings && <td className="border border-black p-1">　</td>}
+                                    {withStandings && <td className="border border-black p-1 font-bold whitespace-nowrap">{rankTextById[ent.id] || '　'}</td>}
                                   </tr>
                                 );
                               })}

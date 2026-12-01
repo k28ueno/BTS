@@ -1789,8 +1789,9 @@ export default function App() {
     const queue = [];
     for (let c = 1; c <= config.courts; c++) {
       const am = getActiveMatchForCourt(c);
-      if (am && am.status === 'completed' && am.completedAt) {
-        queue.push({ court: c, cls: am.cls, completedAt: am.completedAt });
+      // 終了時刻が記録されていない試合（以前の版で記録した棄権など）は、最も古いものとして扱う
+      if (am && am.status === 'completed') {
+        queue.push({ court: c, cls: am.cls, completedAt: am.completedAt || '' });
       }
     }
     return queue.sort((a, b) => a.completedAt.localeCompare(b.completedAt));
@@ -6361,6 +6362,8 @@ export default function App() {
     }
 
     const isFirstCompletion = targetMatch.status !== 'completed';
+    // 棄権でも、コートが空いた時刻が分かるよう、終了時刻を記録する（試合の所要時間の計算には、棄権は含めない）
+    const completedAt = isFirstCompletion ? new Date().toISOString() : undefined;
     if (!isFirstCompletion && !(await applyTournamentChange(tournamentChange))) {
       showTournamentChangeFailed();
       return;
@@ -6372,7 +6375,8 @@ export default function App() {
       team2Score: null,
       gameScores: [],
       forfeitWinnerId: winnerId,
-      status: 'completed'
+      status: 'completed',
+      ...(completedAt ? { completedAt } : {})
     } : m));
 
     if (isSupabaseConfigured) {
@@ -6381,7 +6385,8 @@ export default function App() {
         team2_score: null,
         game_scores: [],
         forfeit_winner_id: winnerId,
-        status: 'completed'
+        status: 'completed',
+        ...(completedAt ? { completed_at: completedAt } : {})
       }).eq('id', matchId).select('id');
       if (!error && savedRows && savedRows.length === 0) {
         showMatchGone(targetMatch, true);

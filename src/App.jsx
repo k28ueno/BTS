@@ -6376,7 +6376,9 @@ export default function App() {
 
     // スコア解除時はコートに配置された状態で「スコア入力（in_progress）」に戻す
     const newStatus = targetMatch.courtNumber ? 'in_progress' : 'waiting';
-    // コートから外れている試合は待機に戻るため、試合の開始時刻と審判の記録も残さない
+    // コートから外れている試合は待機に戻るため、審判の記録も残さない。
+    // 開始時刻は、どちらの場合も消す（残すと、入れ直したときに、取り消すまでの時間も試合の所要時間に含まれ、
+    // 1ゲームの平均時間が狂う。開始時刻の無い試合は、平均の計算に含めない）
     const isBackToWaiting = newStatus === 'waiting';
 
     setMatches(prev => prev.map(m => m.id === matchId ? {
@@ -6387,7 +6389,8 @@ export default function App() {
       forfeitWinnerId: null,
       completedAt: null,
       status: newStatus,
-      ...(isBackToWaiting ? { inProgressAt: null, manualReferee: null } : {})
+      inProgressAt: null,
+      ...(isBackToWaiting ? { manualReferee: null } : {})
     } : m));
     if (isBackToWaiting) {
       setLockedReferees(prev => {
@@ -6405,6 +6408,7 @@ export default function App() {
         forfeit_winner_id: null,
         completed_at: null,
         status: newStatus,
+        in_progress_at: null,
         ...(isBackToWaiting ? getWaitingClearColumns() : {})
       }).eq('id', matchId).select('id');
       if (!error && savedRows && savedRows.length === 0) {

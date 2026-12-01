@@ -957,6 +957,7 @@ export default function App() {
   const adminLastActivityRef = useRef(Date.now()); // 自動ログオフ判定用の最終操作時刻
   const adminLoggedInRef = useRef(false); // fetchEntriesが全項目／公開項目のどちらを取得するか判定するための参照（定期取得のクロージャから最新値を読むためref）
   const wasAdminLoggedInRef = useRef(false);
+  const entriesFullRef = useRef(false); // 画面のエントリーに、連絡先・パスワードなどの全項目が含まれているか（ログイン直後の取得に失敗すると含まれない）
   const entriesFetchSeqRef = useRef(0); // エントリー取得の追い越し防止（古い取得結果で新しい結果を上書きしない）
   const presenceChannelRef = useRef(null); // アクセス中の端末数を数えるRealtime Presenceのチャンネル
   // 「当日の進行状況・対戦表」の閲覧パスワード
@@ -2343,10 +2344,13 @@ export default function App() {
         // あった（対戦カード生成時と後から画面表示する時で組の並びが食い違う原因になる）。
         // idを第二キーにして、常に同じ順序で取得できるようにする
         const seq = ++entriesFetchSeqRef.current;
-        const { data, error } = await supabase.from('entries').select(adminLoggedInRef.current ? '*' : ENTRY_PUBLIC_COLUMNS).order('created_at', { ascending: true }).order('id', { ascending: true });
+        const requestedAll = adminLoggedInRef.current;
+        const { data, error } = await supabase.from('entries').select(requestedAll ? '*' : ENTRY_PUBLIC_COLUMNS).order('created_at', { ascending: true }).order('id', { ascending: true });
         if (!error && data) {
           if (seq !== entriesFetchSeqRef.current) return;
           const formatted = data.map(mapEntryRow);
+          if (requestedAll && formatted.length > 0) entriesFullRef.current = true;
+          else if (!requestedAll) entriesFullRef.current = false;
           setEntries(prev => {
             // 通信の一時的な不調等で0件が返ってきた場合に、既存のエントリーデータを全消去してしまわないよう保護する
             // （意図した全削除は各削除処理側で直接setEntries([])しているため、この定期再取得では反映不要）
@@ -2879,7 +2883,12 @@ export default function App() {
           <p className="text-sm text-gray-600">{actionLabel}する前に、念のため現在のデータをローカルにバックアップ保存できます。</p>
           <div className="flex flex-col sm:flex-row gap-2">
             <button
-              onClick={() => { handleExportBackup(); setDialog(null); onProceed(); }}
+              onClick={async () => {
+                setDialog({ title: "バックアップしています", message: "しばらくお待ちください…", onClose: () => setDialog(null) });
+                if (!(await handleExportBackup())) return; // バックアップできなければ、続きの処理はしない
+                setDialog(null);
+                onProceed();
+              }}
               className="flex-1 bg-emerald-700 hover:bg-emerald-800 text-white font-bold py-2.5 rounded-lg shadow-sm"
             >
               📥 バックアップしてから{actionLabel}
@@ -3074,12 +3083,39 @@ export default function App() {
     });
   };
 
-  const handleExportBackup = () => {
+  // 全項目を含むエントリーを、DBから取り直して返す（取得できなければnull）。画面のエントリーは、ログイン後の取得に
+  // 失敗していると連絡先・パスワードが含まれていないため、そのまま書き出すと、復元したときに情報を失う
+  const loadFullEntries = async () => {
+    if (!isSupabaseConfigured) return entries;
+    try {
+      const { data, error } = await supabase.from('entries').select('*').order('created_at', { ascending: true }).order('id', { ascending: true });
+      if (error || !data || (data.length === 0 && entries.length > 0)) return null;
+      return data.map(mapEntryRow);
+    } catch (err) {
+      console.error('エントリーの全項目の取得に失敗しました:', err);
+      return null;
+    }
+  };
+  // 連絡先・パスワードなどが揃っていないエントリーを、編集・書き出しに使わせない
+  const ensureFullEntries = () => {
+    if (!isSupabaseConfigured || entriesFullRef.current || entries.length === 0) return true;
+    setDialog({ title: "エントリーの情報を取得できていません", message: "連絡先・区分などの項目をまだ取得できていません（このまま続けると、空欄や誤った区分で保存されます）。通信状況を確認して、少し待ってからもう一度お試しください。", onClose: () => setDialog(null) });
+    fetchEntries();
+    return false;
+  };
+
+  // 返り値：保存できたらtrue
+  const handleExportBackup = async () => {
+    const fullEntries = await loadFullEntries();
+    if (!fullEntries) {
+      setDialog({ title: "バックアップできません", message: "連絡先・パスワードを含むエントリーの全項目を取得できなかったため、バックアップファイルを作成しませんでした。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+      return false;
+    }
     const backupData = {
       version: '1.0',
       exportDate: new Date().toISOString(),
       config: config,
-      entries: entries,
+      entries: fullEntries,
       matches: matches,
       lastCourtReferees: lastCourtReferees,
       // コートに置いた時点で確定した審判（復元したときに、同じ審判になるようにする）
@@ -3100,6 +3136,7 @@ export default function App() {
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    return true;
   };
 
   const handleImportBackup = (event) => {
@@ -3114,9 +3151,17 @@ export default function App() {
           throw new Error('バックアップファイルのフォーマットが正しくありません。');
         }
 
+        const isMissingPersonalInfo = data.entries.length > 0 && data.entries.every(ent => !ent.contact && !ent.password);
         setDialog({
           title: "バックアップ復元の確認",
-          message: "現在のすべての設定・エントリー・試合結果データを上書き復元します。本当によろしいですか？",
+          message: (
+            <div className="text-left space-y-3">
+              {isMissingPersonalInfo && (
+                <p className="text-red-800 font-bold bg-red-50 border border-red-200 rounded-lg p-3 text-sm">⚠️ このファイルには、連絡先とパスワードが1件も入っていません（正しく作成できなかったバックアップの可能性があります）。復元すると、現在の連絡先・パスワード・区分などが失われます。</p>
+              )}
+              <p>現在のすべての設定・エントリー・試合結果データを上書き復元します。本当によろしいですか？</p>
+            </div>
+          ),
           confirmText: "復元する",
           confirmBg: "bg-[#2c5f4e] hover:bg-[#1f4236]",
           onConfirm: async () => {
@@ -4983,6 +5028,7 @@ export default function App() {
 
   // エントリー一覧をExcel（.xlsx）としてダウンロードする
   const handleExportEntriesExcel = () => {
+    if (!ensureFullEntries()) return;
     const rows = entries.map(ent => ({
       'クラス': ent.cls || '',
       '所属クラブ': ent.club || '',
@@ -8415,7 +8461,7 @@ export default function App() {
                         <td className="p-3 font-bold text-xs whitespace-nowrap">{ent.feeCategory || ent.p1Fee || '一般'}</td>
                         <td className="p-3 whitespace-nowrap">{ent.contact}</td>
                         <td className="p-3 flex flex-col gap-1">
-                           <button onClick={() => { setEntryForm({...ent, feeCategory: ent.feeCategory || ent.p1Fee || '一般'}); setCurrentEditId(ent.id); setEditMode(true); setCurrentTab('entry'); }} className="bg-blue-500 text-white px-2 py-1 rounded text-xs">編集</button>
+                           <button onClick={() => { if (!ensureFullEntries()) return; setEntryForm({...ent, feeCategory: ent.feeCategory || ent.p1Fee || '一般'}); setCurrentEditId(ent.id); setEditMode(true); setCurrentTab('entry'); }} className="bg-blue-500 text-white px-2 py-1 rounded text-xs">編集</button>
                            <button onClick={() => handleDeleteEntry(ent.id, ent.p1Name)} className="bg-red-500 text-white px-2 py-1 rounded text-xs">削除</button>
                         </td>
                       </tr>
@@ -9790,7 +9836,7 @@ export default function App() {
                              <p className="text-sm text-gray-600 font-medium">現在の全状態をファイル（.json）として保存します。</p>
                           </div>
                           <button
-                            onClick={handleExportBackup}
+                            onClick={() => handleExportBackup()}
                             className="w-full bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-base py-3 px-4 rounded-lg shadow-md flex items-center justify-center gap-2 transition-colors"
                           >
                              📥 バックアップファイルを保存（退避）

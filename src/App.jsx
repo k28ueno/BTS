@@ -4608,12 +4608,53 @@ export default function App() {
     setDialog({ title: "3位決定戦 対戦カード生成完了", message: `【${cls}】準決勝で敗れた2組による3位決定戦の対戦カードを生成しました。`, onClose: () => setDialog(null) });
   };
 
+  // 「決勝結果をダミー作成」で作った対戦カードか（本物の対戦カードは、並び順が99000未満で、試合番号がある）
+  const isDummyFinalMatch = (m) => m.matchType === 'tournament' && (m.matchOrder === 99000 || m.matchOrder === 99001) && m.matchNo == null;
+
+  // ダミーで作成した決勝・3位決定戦の結果を取り消す（本物の対戦カードは消さない）
+  const handleRemoveDummyFinal = (cls) => {
+    setDialog({
+      title: "ダミー結果の取り消し",
+      message: `【${cls}】のダミーで作成した決勝（・3位決定戦）の結果を削除します。本物の試合結果は削除しません。よろしいですか？`,
+      confirmText: "取り消す",
+      confirmBg: "bg-orange-500 hover:bg-orange-600",
+      onConfirm: async () => {
+        setDialog(null);
+        if (isSupabaseConfigured) {
+          const { error } = await supabase.from('matches').delete().eq('cls', cls).eq('match_type', 'tournament').in('match_order', [99000, 99001]).is('match_no', null);
+          if (error) {
+            setDialog({ title: "取り消せませんでした", message: "ダミー結果を削除できませんでした。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+            fetchMatches();
+            return;
+          }
+        }
+        setMatches(prev => prev.filter(m => !(m.cls === cls && isDummyFinalMatch(m))));
+        setDialog({ title: "取り消し完了", message: `【${cls}】のダミーの決勝結果を取り消しました。`, onClose: () => setDialog(null) });
+      },
+      onClose: () => setDialog(null)
+    });
+  };
+
   // 【ローカル動作確認専用】予選・決勝トーナメントを実際に進行させずに、決勝（と3位決定戦）
   // の対戦カードだけをランダムな結果で「完了」状態にし、表彰状のデザイン・印刷を確認できる
   // ようにする。既に決勝の結果が確定しているクラスは、実データを誤って上書きしないよう対象外とする
   const handleSimulateFinalForCertTest = async (cls) => {
     if (getClassFinalResult(cls)) {
       setDialog({ title: "実行不可", message: `【${cls}】は既に決勝の結果が確定しています。実際の大会結果を誤って上書きしないため、この機能は対象外です。`, onClose: () => setDialog(null) });
+      return;
+    }
+    // 本物の決勝トーナメントの対戦カードがあるクラスでは、上書きしてしまうため作成しない（他の端末で作られた場合も含む）
+    let hasTournamentCard = matches.some(m => m.cls === cls && m.matchType === 'tournament');
+    if (isSupabaseConfigured) {
+      const { data: cards, error: cardsError } = await supabase.from('matches').select('id').eq('cls', cls).eq('match_type', 'tournament');
+      if (cardsError) {
+        setDialog({ title: "実行不可", message: "決勝トーナメントの対戦カードの有無を確認できなかったため、中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+        return;
+      }
+      hasTournamentCard = hasTournamentCard || cards.length > 0;
+    }
+    if (hasTournamentCard) {
+      setDialog({ title: "実行不可", message: `【${cls}】には既に決勝トーナメントの対戦カードがあります。本物の対戦カードや試合結果を上書きしないため、ダミーは作成できません。`, onClose: () => setDialog(null) });
       return;
     }
     const clsEntries = entries.filter(e => e.cls === cls);
@@ -4666,17 +4707,23 @@ export default function App() {
       });
     }
 
-    setMatches(prev => [...prev.filter(m => !dummyMatches.some(dm => dm.id === m.id)), ...dummyMatches]);
     if (isSupabaseConfigured) {
-      await Promise.all(dummyMatches.map(m => supabase.from('matches').upsert({
+      // 同じIDの試合が既にある場合は、上書きせずに失敗させる（upsertは使わない）
+      const { error } = await supabase.from('matches').insert(dummyMatches.map(m => ({
         id: m.id, cls: m.cls, group_name: m.group, match_type: m.matchType, court_number: m.courtNumber,
         team1_id: m.team1Id, team2_id: m.team2Id, team1_score: m.team1Score, team2_score: m.team2Score,
         match_rule: m.matchRule, game_scores: m.gameScores, status: m.status, match_order: m.matchOrder, match_no: m.matchNo
       })));
+      if (error) {
+        setDialog({ title: "作成できませんでした", message: "ダミーの決勝結果を保存できませんでした。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+        fetchMatches();
+        return;
+      }
     }
+    setMatches(prev => [...prev.filter(m => !dummyMatches.some(dm => dm.id === m.id)), ...dummyMatches]);
     setDialog({
       title: "表彰状テスト用データを作成しました",
-      message: `【${cls}】の決勝${dummyMatches.length > 1 ? '・3位決定戦' : ''}を、テスト用のランダムな結果で完了扱いにしました。「表彰状」画面で確認できます。実際の大会結果ではありません。元に戻すにはこのクラスの決勝カードを削除するか、「試合結果のみ初期化」をご利用ください。`,
+      message: `【${cls}】の決勝${dummyMatches.length > 1 ? '・3位決定戦' : ''}を、テスト用のランダムな結果で完了扱いにしました。「表彰状」画面で確認できます。実際の大会結果ではありません。元に戻すには、データ管理の「ダミー結果を取り消す」を押してください（大会の前に、必ず取り消してください）。`,
       onClose: () => setDialog(null)
     });
   };
@@ -9821,7 +9868,7 @@ export default function App() {
                        🏆 表彰状テスト（決勝結果をダミーで作成）
                     </h4>
                     <p className="text-base text-gray-600 font-medium mb-4">
-                       実際に予選・決勝トーナメントを進行させなくても、選択したクラスの決勝（準決勝が存在する規模なら3位決定戦も）をランダムな結果で完了扱いにし、「表彰状」画面のデザイン・印刷を確認できます。既に決勝結果が確定しているクラスは、実データ保護のため対象外です。
+                       実際に予選・決勝トーナメントを進行させなくても、選択したクラスの決勝（準決勝が存在する規模なら3位決定戦も）をランダムな結果で完了扱いにし、「表彰状」画面のデザイン・印刷を確認できます。決勝トーナメントの対戦カードがあるクラスは、実データ保護のため対象外です。作成したダミーは「ダミー結果を取り消す」で削除できます。
                     </p>
                     <div className="flex items-center gap-3 bg-gray-50 p-5 rounded-lg border">
                        <select
@@ -9842,6 +9889,14 @@ export default function App() {
                        >
                           🧪 決勝結果をダミー作成
                        </button>
+                       {matches.some(m => m.cls === (certTestClass || config.classes[0]) && isDummyFinalMatch(m)) && (
+                         <button
+                           onClick={() => handleRemoveDummyFinal(certTestClass || config.classes[0])}
+                           className="bg-orange-500 hover:bg-orange-600 text-white font-bold px-5 py-2.5 rounded-lg shadow-md flex items-center gap-2 transition-colors"
+                         >
+                            ↩️ ダミー結果を取り消す
+                         </button>
+                       )}
                     </div>
                  </div>
 

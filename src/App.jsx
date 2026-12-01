@@ -579,15 +579,36 @@ const parseClassSuffix = (str) => {
   return { base: str, type: 'ダブルス' };
 };
 
-// 携帯電話番号の入力補助：スマホのテンキー（type="tel"）では機種によって
-// 「-」が入力しづらいことがあるため、数字だけ入力すれば自動でハイフンを
-// 挿入する（090-1234-5678 の3-4-4桁区切り）。既に「-」が含まれていても
-// 一旦数字だけ取り出してから整形し直すので、貼り付け・部分編集にも対応する
-const formatMobilePhoneNumber = (str) => {
-  const digits = (str || '').replace(/[^\d]/g, '').slice(0, 11);
-  if (digits.length <= 3) return digits;
-  if (digits.length <= 7) return `${digits.slice(0, 3)}-${digits.slice(3)}`;
-  return `${digits.slice(0, 3)}-${digits.slice(3, 7)}-${digits.slice(7)}`;
+// 市外局番の桁数が分かる固定電話などの区切り（この地域と近隣・主な局番）。長い市外局番を先に調べる
+const LANDLINE_PATTERNS = [
+  { prefix: /^(0120|0570)/, sizes: [4, 3, 3] },
+  { prefix: /^(059[4-9]|073[5-9])/, sizes: [4, 2, 4] },
+  { prefix: /^(059|073|052)/, sizes: [3, 3, 4] },
+  { prefix: /^(03|06)/, sizes: [2, 4, 4] }
+];
+const splitDigits = (digits, sizes) => {
+  const parts = [];
+  let rest = digits;
+  sizes.forEach(size => {
+    if (rest) parts.push(rest.slice(0, size));
+    rest = rest.slice(size);
+  });
+  return parts.join('-');
+};
+// 電話番号の入力補助：スマホのテンキー（type="tel"）では機種によって「-」が入力しづらいことがあるため、数字だけ
+// 入力すれば自動でハイフンを挿入する。全角の数字・記号は半角にする。既に「-」が含まれていても区切り直すため、
+// 貼り付け・部分編集にも対応する
+// ・携帯電話・IP電話（050・070・080・090）：入力の途中から 3-4-4桁 に区切る（0800は 4-3-4桁）
+// ・固定電話：市外局番の桁数が分かるものだけ、10桁そろったときに区切る。分からないものは、誤った区切りにならないよう、
+//   入力されたハイフンのままにする
+const formatPhoneNumber = (str) => {
+  const text = String(str ?? '').normalize('NFKC').replace(/[‐‑‒–—―−ー]/g, '-').replace(/[^\d-]/g, '');
+  const digits = text.replace(/-/g, '');
+  if (/^0800/.test(digits)) return splitDigits(digits.slice(0, 11), [4, 3, 4]);
+  if (/^0[5789]0/.test(digits)) return splitDigits(digits.slice(0, 11), [3, 4, 4]);
+  const pattern = digits.length === 10 ? LANDLINE_PATTERNS.find(p => p.prefix.test(digits)) : null;
+  if (pattern) return splitDigits(digits, pattern.sizes);
+  return text.slice(0, 13);
 };
 
 const formatHHMM = (str) => {
@@ -8092,7 +8113,12 @@ export default function App() {
 
         <div>
            <label className="block text-sm font-bold text-gray-700 mb-1">代表者連絡先（携帯番号） <span className="text-red-500">*</span></label>
-           <input type="tel" placeholder="090-XXXX-XXXX" className="w-full p-2 border rounded" required value={entryForm.contact} onChange={e => setEntryForm({...entryForm, contact: formatMobilePhoneNumber(e.target.value)})} />
+           <input type="tel" placeholder="090-XXXX-XXXX" className="w-full p-2 border rounded" required value={entryForm.contact}
+             // 全角入力の変換中に書き換えると、文字が消えたり重複したりするため、変換が終わってから整える
+             onChange={e => { const typed = e.target.value; const isComposing = e.nativeEvent.isComposing; setEntryForm(prev => ({ ...prev, contact: isComposing ? typed : formatPhoneNumber(typed) })); }}
+             onCompositionEnd={e => { const typed = e.target.value; setEntryForm(prev => ({ ...prev, contact: formatPhoneNumber(typed) })); }}
+             onBlur={e => { const typed = e.target.value; setEntryForm(prev => ({ ...prev, contact: formatPhoneNumber(typed) })); }}
+           />
            <p className="text-xs text-gray-500 mt-1">※「-」の入力は不要です。数字だけ入力すると自動的にハイフンが入ります。</p>
         </div>
         <div className="grid grid-cols-2 gap-4 border p-4 rounded bg-blue-50">

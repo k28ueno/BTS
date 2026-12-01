@@ -1289,6 +1289,13 @@ export default function App() {
     return occupied;
   };
 
+  // 棄権した（不戦敗になった試合がある）組。会場にいない・試合ができない可能性があるため、自動では審判に割り当てない
+  const getWithdrawnIds = () => new Set(matches
+    .filter(x => x.forfeitWinnerId)
+    .map(x => getMatchResult(x))
+    .filter(result => result && result.loserId != null)
+    .map(result => String(result.loserId)));
+
   // 他のコートで、今まさに試合中（コール前を含む）か審判中の組。直前の試合の勝者・敗者をそのまま審判にしてよいかの判定に使う。
   // （getAllOccupiedRefereeIdsは「審判の予定」も含むため、代わりの審判を探すときにだけ使う）
   const getBusyIdsOnOtherCourts = (currentCourtNum, extraOccupiedIds, ignoreMatchId = null) => {
@@ -1390,6 +1397,7 @@ export default function App() {
     // それでも見つからなければ本部スタッフに依頼する
     // （「他に次戦の予定がある」だけでは対象から外さない＝ラウンドロビンでは常にほぼ全員に次戦があるため）
     const occupiedRefIds = getAllOccupiedRefereeIds(m.courtNumber, extraOccupiedIds, options.ignoreMatchId || null);
+    const withdrawnIds = getWithdrawnIds();
 
     // 自分自身にまだ消化していない試合（この後控えている試合）があるかどうか。
     // 決勝トーナメント終盤など、既に敗退して試合が残っていない組が他にいる場面では、
@@ -1403,7 +1411,7 @@ export default function App() {
     const findCandidates = (excludeIds) => {
       const classRank = (e) => (e.cls !== m.cls ? 1 : 0);
       return entries
-        .filter(e => e.checkedIn && !excludeIds.has(String(e.id)) && !occupiedRefIds.has(String(e.id)))
+        .filter(e => e.checkedIn && !withdrawnIds.has(String(e.id)) && !excludeIds.has(String(e.id)) && !occupiedRefIds.has(String(e.id)))
         .sort((a, b) =>
           classRank(a) - classRank(b) ||
           Number(hasPendingMatchOfOwn(String(a.id))) - Number(hasPendingMatchOfOwn(String(b.id))) ||
@@ -1420,7 +1428,7 @@ export default function App() {
       const t1Raw = String(m.team1Id);
       const t2Raw = String(m.team2Id);
       let pool = getTournamentEliminatedPool(m.cls)
-        .filter(e => !occupiedRefIds.has(String(e.id)) && String(e.id) !== t1Raw && String(e.id) !== t2Raw);
+        .filter(e => !withdrawnIds.has(String(e.id)) && !occupiedRefIds.has(String(e.id)) && String(e.id) !== t1Raw && String(e.id) !== t2Raw);
 
       // 決勝トーナメント1回戦は、上のプールが必ず空になる（まだ誰も決勝トーナメントで
       // 敗退していないため）。この場合に限り、2試合ずつ組になる「相方の1回戦」の両ペアを
@@ -1432,7 +1440,7 @@ export default function App() {
           const partnerCandidates = [partnerMatch.team1Id, partnerMatch.team2Id]
             .map(id => entries.find(e => String(e.id) === String(id)))
             .filter(Boolean)
-            .filter(e => !occupiedRefIds.has(String(e.id)) && String(e.id) !== t1Raw && String(e.id) !== t2Raw &&
+            .filter(e => !withdrawnIds.has(String(e.id)) && !occupiedRefIds.has(String(e.id)) && String(e.id) !== t1Raw && String(e.id) !== t2Raw &&
               !pool.some(p => String(p.id) === String(e.id)))
             .sort((a, b) => String(a.id).localeCompare(String(b.id)));
           pool = [...pool, ...partnerCandidates];
@@ -1446,7 +1454,7 @@ export default function App() {
       }
       return {
         main: STAFF_REFEREE_LABEL, mainId: null, line: STAFF_REFEREE_LABEL, lineId: null,
-        substitutionNotes: [`決勝トーナメントで敗退したペアがまだいないため、${STAFF_REFEREE_LABEL}してください`]
+        substitutionNotes: [`審判を担当できる敗退ペアがいないため、${STAFF_REFEREE_LABEL}してください`]
       };
     }
 
@@ -1479,6 +1487,7 @@ export default function App() {
       const getUnavailableReason = (roleId) => {
         if (String(roleId) === t1 || String(roleId) === t2) return '直後に連戦になるため';
         if (busyIds.has(String(roleId))) return '他のコートで試合中または審判中のため';
+        if (m.status !== 'completed' && withdrawnIds.has(String(roleId))) return '棄権しているため';
         return null;
       };
 
@@ -1597,6 +1606,7 @@ export default function App() {
   // 🔴現在使用中（選択不可・理由表示）の3段階に分類する
   const getAllRefereeCandidates = (m) => {
     const busyMap = getBusyTeamDetails();
+    const withdrawnIds = getWithdrawnIds();
     const t1 = String(m.team1Id);
     const t2 = String(m.team2Id);
     return entries
@@ -1605,6 +1615,9 @@ export default function App() {
         const busy = busyMap.get(String(e.id));
         if (busy) {
           return { entry: e, tier: 'red', reason: `第${busy.court}コートで${busy.role === '試合進行中' ? '試合中' : '審判担当中'}` };
+        }
+        if (withdrawnIds.has(String(e.id))) {
+          return { entry: e, tier: 'yellow', reason: `棄権した試合があります（${e.cls}）` };
         }
         if (e.cls === m.cls) {
           return { entry: e, tier: 'green', reason: '同クラス・現在空き' };

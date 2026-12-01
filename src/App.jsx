@@ -5677,10 +5677,32 @@ export default function App() {
     }
   };
 
-  const handleAdminLogout = () => {
+  // ログアウトしたときに、開いたままの管理者用の画面（結果入力・コール・審判変更・インポートなど）を閉じる
+  const closeAdminScreens = () => {
+    setScoreModal(null);
+    setCallAnnouncement(null);
+    setRefereeEditModal(null);
+    setImportMapping(null);
+    setTapMoveSelection(null);
+    setDraggingMatchId(null);
+    setRefTooltipOpenKey(null);
+    discardEditForm(); // 管理者が編集していたエントリーの連絡先などを残さない
+  };
+  const logoutAdmin = () => {
+    adminLoggedInRef.current = false; // 次の描画を待たずに、管理者用の保存処理を止める
     releaseAdminSession();
     setIsAdminLoggedIn(false);
+    closeAdminScreens();
   };
+  // 管理者の操作で結果を保存する前に、ログイン中かを確かめる（入力画面が残っていた場合の備え）
+  const ensureAdminLoggedIn = () => {
+    if (adminLoggedInRef.current) return true;
+    closeAdminScreens();
+    setDialog({ title: "ログアウトしています", message: "管理者ログインが切れているため、保存していません。もう一度ログインしてから操作してください。", onClose: () => setDialog(null) });
+    return false;
+  };
+
+  const handleAdminLogout = () => logoutAdmin();
 
   // データ管理画面：本番DB／テストDBの切替。切替後は再読み込みして読み込み直す（管理者ログインは外れる）
   const applyDbMode = (toTest) => {
@@ -5948,8 +5970,7 @@ export default function App() {
 
     const checkInterval = setInterval(() => {
       if (Date.now() - adminLastActivityRef.current >= timeoutMs) {
-        releaseAdminSession();
-        setIsAdminLoggedIn(false);
+        logoutAdmin();
         setCurrentTab('home');
         setDialog({ title: "自動ログオフ", message: `${timeoutMinutes}分間操作がなかったため、自動的にログオフしました。`, onClose: () => setDialog(null) });
       }
@@ -6307,6 +6328,7 @@ export default function App() {
   // askFirst：初期化するものが無くても、結果を消す前に確認する（コートカードの「戻る」用）
   // openedMatch：確認を表示した時点の試合。確認している間に、他の端末で結果が変わっていれば中止する
   const handleResetScore = async (matchId, confirmed = false, askFirst = false, openedMatch = null) => {
+    if (!ensureAdminLoggedIn()) return;
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
     if (openedMatch && signatureOf(openedMatch) !== signatureOf(targetMatch)) {
@@ -6500,6 +6522,7 @@ export default function App() {
   // gameScores: [{team1, team2}, ...]（ゲームごとの得点）。試合ルールに従って勝敗が
   // 確定していない場合は保存しない
   const handleSaveScore = async (matchId, gameScores, confirmed = false) => {
+    if (!ensureAdminLoggedIn()) return;
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) {
       // 入力している間に、他の端末で試合が削除された
@@ -6663,6 +6686,7 @@ export default function App() {
   // 勝敗数には反映するが得失点差には影響させない（スコア解除でいつでも元に戻せる）
   // openedMatch：確認を表示した時点の試合。確認している間に、他の端末で結果が変わっていれば中止する
   const handleForfeitMatch = async (matchId, loserId, confirmed = false, openedMatch = null) => {
+    if (!ensureAdminLoggedIn()) return;
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) {
       if (openedMatch) showMatchGone(openedMatch, true);

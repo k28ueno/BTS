@@ -5298,6 +5298,12 @@ export default function App() {
   // スコア入力ダイアログを開く。既存のgameScoresがあればそれを初期値にし、無ければ
   // 第1ゲーム分だけ空欄の入力行を用意する
   const openScoreModal = (match) => {
+    // 決勝トーナメントが始まっているクラスの、終了した予選の結果は修正できない
+    const startedMatch = match.matchType === 'league' && match.status === 'completed' ? getStartedTournamentMatch(match.cls) : null;
+    if (startedMatch) {
+      showLeagueResultLocked(startedMatch);
+      return;
+    }
     const initialGameScores = Array.isArray(match.gameScores) && match.gameScores.length > 0
       ? match.gameScores.map(g => ({ team1: g && g.team1 != null ? g.team1 : '', team2: g && g.team2 != null ? g.team2 : '' }))
       : [{ team1: '', team2: '' }];
@@ -5358,26 +5364,58 @@ export default function App() {
     return '';
   };
 
-  const showLeagueResultLocked = (cls) => {
+  const showLeagueResultLocked = (startedMatch) => {
+    const matchNo = typeof startedMatch.matchNo === 'number' ? `（第${startedMatch.matchNo}試合）` : '';
     setScoreModal(null);
     setDialog({
       title: "修正不可",
-      message: `【${cls}】は決勝の対戦カードが既にコール済のため、予選の試合結果は修正・取り消しできません。`,
+      message: `【${startedMatch.cls}】は決勝トーナメントの${startedMatch.group}${matchNo}が始まっている（コートに配置、または結果が入力されている）ため、予選の試合結果は修正・取り消しできません。`,
       onClose: () => setDialog(null)
     });
   };
 
-  // 予選の結果を取り消すと、その結果をもとにした決勝の枠・対戦カードと、同じグループの抽選の順位は無効になる。
-  // 取り消しと一緒に初期化する内容を返す（startedは、既に始まっていて取り消せない決勝の試合）
-  const getLeagueResetImpact = (targetMatch) => {
+  // 予選の結果を取り消す・修正すると、その結果をもとにした決勝の枠・対戦カードと、同じグループの抽選の順位は無効になる。
+  // 一緒に初期化する内容を返す（textsは、確認画面に表示する内容。無ければ初期化するものは無い）
+  const getLeagueChangeImpact = (targetMatch) => {
     const classEntries = entries.filter(e => e.cls === targetMatch.cls);
-    const cards = matches.filter(m => m.cls === targetMatch.cls && m.matchType === 'tournament');
-    return {
-      started: cards.find(m => m.status !== 'waiting' || m.courtNumber !== null || isMatchScored(m)),
-      cardIds: cards.map(m => m.id),
-      placedIds: classEntries.filter(e => e.tournamentPosition != null).map(e => e.id),
-      tieIds: classEntries.filter(e => e.group === targetMatch.group && e.tieRank != null).map(e => e.id)
-    };
+    const cardIds = matches.filter(m => m.cls === targetMatch.cls && m.matchType === 'tournament').map(m => m.id);
+    const placedIds = classEntries.filter(e => e.tournamentPosition != null).map(e => e.id);
+    const tieIds = classEntries.filter(e => e.group === targetMatch.group && e.tieRank != null).map(e => e.id);
+    const texts = [
+      cardIds.length > 0 && `決勝トーナメントの対戦カード${cardIds.length}件`,
+      placedIds.length > 0 && `決勝トーナメントの枠（${placedIds.length}組）`,
+      tieIds.length > 0 && `グループ${targetMatch.group}の抽選などで決めた順位`
+    ].filter(Boolean);
+    return { cardIds, placedIds, tieIds, texts };
+  };
+
+  // 予選の結果を修正する前の確認。決勝トーナメントの配置などを初期化してよいかを尋ねる
+  const confirmLeagueChange = (targetMatch, impact, run) => setDialog({
+    title: "予選の結果を修正します",
+    message: (
+      <div className="text-left space-y-2">
+        <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm font-bold">
+          {impact.cardIds.length > 0 || impact.placedIds.length > 0
+            ? `⚠️ 【${targetMatch.cls}】の決勝トーナメントの配置を初期化して良いですか？`
+            : `⚠️ 【${targetMatch.cls}】のグループ${targetMatch.group}の抽選などで決めた順位を初期化して良いですか？`}
+        </p>
+        <p className="text-sm">初期化する内容：{impact.texts.join('、')}</p>
+        <p className="text-sm">修正した後に、決勝トーナメントの配置と対戦カードの生成をやり直してください。</p>
+      </div>
+    ),
+    confirmText: "OK（初期化して修正する）",
+    confirmBg: "bg-orange-500 hover:bg-orange-600",
+    closeText: "キャンセル",
+    onConfirm: async () => { setDialog(null); await run(); },
+    onClose: () => setDialog(null)
+  });
+
+  // 予選の結果の修正・棄権で、決勝側の初期化や結果の保存に失敗したときの案内
+  const showLeagueChangeFailed = (message) => {
+    setScoreModal(null);
+    setDialog({ title: "修正できませんでした", message, onClose: () => setDialog(null) });
+    fetchEntries();
+    fetchMatches();
   };
 
   // 決勝の枠・対戦カード・抽選の順位を初期化する。保存に失敗したらfalseを返す（予選の結果の取り消しも中止する）
@@ -5415,28 +5453,16 @@ export default function App() {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
 
-    // 保存と同じ条件で、予選の結果を取り消せないようにする（取り消すと、入力し直せなくなるため）
-    if (targetMatch.matchType === 'league' && isFinalCalled(targetMatch.cls)) {
-      showLeagueResultLocked(targetMatch.cls);
+    // 決勝トーナメントが始まっているクラスでは、予選の結果を取り消せない
+    const startedMatch = targetMatch.matchType === 'league' ? getStartedTournamentMatch(targetMatch.cls) : null;
+    if (startedMatch) {
+      showLeagueResultLocked(startedMatch);
       return;
     }
 
     // 予選の結果を取り消す場合は、決勝の枠・対戦カードなどが残らないようにする
-    const leagueImpact = targetMatch.matchType === 'league' ? getLeagueResetImpact(targetMatch) : null;
-    const impactTexts = !leagueImpact ? [] : [
-      leagueImpact.cardIds.length > 0 && `決勝トーナメントの対戦カード${leagueImpact.cardIds.length}件`,
-      leagueImpact.placedIds.length > 0 && `決勝トーナメントの枠（${leagueImpact.placedIds.length}組）`,
-      leagueImpact.tieIds.length > 0 && `グループ${targetMatch.group}の抽選などで決めた順位`
-    ].filter(Boolean);
-    if (leagueImpact && leagueImpact.started) {
-      setScoreModal(null);
-      setDialog({
-        title: "取り消せません",
-        message: `【${targetMatch.cls}】は決勝トーナメントの${leagueImpact.started.group}（第${leagueImpact.started.matchNo}試合）が始まっている（コートに配置、または結果が入力されている）ため、予選の結果を取り消せません。点数の訂正は「スコア修正」で行ってください。`,
-        onClose: () => setDialog(null)
-      });
-      return;
-    }
+    const leagueImpact = targetMatch.matchType === 'league' ? getLeagueChangeImpact(targetMatch) : null;
+    const impactTexts = leagueImpact ? leagueImpact.texts : [];
     if (impactTexts.length > 0 && confirmed !== true) {
       setScoreModal(null);
       setDialog({
@@ -5570,14 +5596,15 @@ export default function App() {
 
   // gameScores: [{team1, team2}, ...]（ゲームごとの得点）。試合ルールに従って勝敗が
   // 確定していない場合は保存しない
-  const handleSaveScore = async (matchId, gameScores) => {
+  const handleSaveScore = async (matchId, gameScores, confirmed = false) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
 
-    // 決勝の対戦カードが既にコール済（〜完了）まで進んでいる場合、予選の結果を
-    // 今さら修正するとグループ順位・決勝トーナメントの枠と食い違ってしまうため禁止する
-    if (targetMatch.matchType === 'league' && isFinalCalled(targetMatch.cls)) {
-      showLeagueResultLocked(targetMatch.cls);
+    // 終了した予選の修正は、決勝トーナメントの試合が1つでも始まっていれば禁止する（組み合わせと食い違うため）
+    const isLeagueCorrection = targetMatch.matchType === 'league' && targetMatch.status === 'completed';
+    const startedMatch = isLeagueCorrection ? getStartedTournamentMatch(targetMatch.cls) : null;
+    if (startedMatch) {
+      showLeagueResultLocked(startedMatch);
       return;
     }
 
@@ -5603,12 +5630,26 @@ export default function App() {
       return;
     }
 
+    // 終了した予選の点数を変える場合は、確認のうえで決勝トーナメントの配置などを初期化する（点数が変わらなければ何もしない）
+    const isSameScore = !targetMatch.forfeitWinnerId && JSON.stringify(cleanedGameScores.map(g => [g.team1, g.team2])) ===
+      JSON.stringify((targetMatch.gameScores || []).map(g => [Number(g.team1), Number(g.team2)]));
+    const leagueImpact = isLeagueCorrection && !isSameScore ? getLeagueChangeImpact(targetMatch) : null;
+    const needsInit = !!leagueImpact && leagueImpact.texts.length > 0;
+    if (needsInit && confirmed !== true) {
+      confirmLeagueChange(targetMatch, leagueImpact, () => drawActionRef.current.saveScore(matchId, gameScores, true));
+      return;
+    }
+    if (needsInit && !(await clearLeagueDependents(leagueImpact))) {
+      showLeagueChangeFailed("決勝トーナメントの配置を初期化できなかったため、予選の結果の修正を中止しました。通信状況を確認して、もう一度お試しください。");
+      return;
+    }
+
     // 初めてスコアを確定した時だけスコア入力完了時刻を記録する（後からの「スコア修正」では
     // 上書きしない）。試合受付（in_progress開始）からの所要時間を平均試合時間の算出に使う
     const isFirstCompletion = targetMatch.status !== 'completed';
     const completedAt = isFirstCompletion ? new Date().toISOString() : undefined;
 
-    const updated = matches.map(m => m.id === matchId ? {
+    setMatches(prev => prev.map(m => m.id === matchId ? {
       ...m,
       team1Score: null,
       team2Score: null,
@@ -5617,11 +5658,10 @@ export default function App() {
       forfeitWinnerId: null,
       status: 'completed',
       ...(completedAt ? { completedAt } : {})
-    } : m);
-    setMatches(updated);
+    } : m));
 
     if (isSupabaseConfigured) {
-      await supabase.from('matches').update({
+      const { error } = await supabase.from('matches').update({
         team1_score: null,
         team2_score: null,
         game_scores: cleanedGameScores,
@@ -5630,6 +5670,10 @@ export default function App() {
         status: 'completed',
         ...(completedAt ? { completed_at: completedAt } : {})
       }).eq('id', matchId);
+      if (error && isLeagueCorrection) {
+        showLeagueChangeFailed("予選の結果の修正を保存できませんでした。通信状況を確認して、もう一度お試しください。");
+        return;
+      }
     }
 
     const resultMatch = { ...targetMatch, matchRule, gameScores: cleanedGameScores };
@@ -5656,7 +5700,7 @@ export default function App() {
 
     setScoreModal(null);
 
-    const changeNote = getTournamentChangeNote(tournamentChange);
+    const changeNote = needsInit ? `【${targetMatch.cls}】の${leagueImpact.texts.join('、')}も初期化しました。` : getTournamentChangeNote(tournamentChange);
     setDialog({
       title: "スコア保存完了",
       message: (
@@ -5673,13 +5717,26 @@ export default function App() {
 
   // 棄権による不戦勝処理。スコアではなくforfeitWinnerIdで結果を記録し、
   // 勝敗数には反映するが得失点差には影響させない（スコア解除でいつでも元に戻せる）
-  const handleForfeitMatch = async (matchId, loserId) => {
+  const handleForfeitMatch = async (matchId, loserId, confirmed = false) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
     const winnerId = String(targetMatch.team1Id) === String(loserId) ? targetMatch.team2Id : targetMatch.team1Id;
 
-    if (targetMatch.matchType === 'league' && isFinalCalled(targetMatch.cls)) {
-      showLeagueResultLocked(targetMatch.cls);
+    // 終了した予選の結果を棄権に変えるのも、点数の修正と同じ扱いにする
+    const isLeagueCorrection = targetMatch.matchType === 'league' && targetMatch.status === 'completed';
+    const startedMatch = isLeagueCorrection ? getStartedTournamentMatch(targetMatch.cls) : null;
+    if (startedMatch) {
+      showLeagueResultLocked(startedMatch);
+      return;
+    }
+    const leagueImpact = isLeagueCorrection && String(targetMatch.forfeitWinnerId) !== String(winnerId) ? getLeagueChangeImpact(targetMatch) : null;
+    const needsInit = !!leagueImpact && leagueImpact.texts.length > 0;
+    if (needsInit && confirmed !== true) {
+      confirmLeagueChange(targetMatch, leagueImpact, () => drawActionRef.current.forfeit(matchId, loserId, true));
+      return;
+    }
+    if (needsInit && !(await clearLeagueDependents(leagueImpact))) {
+      showLeagueChangeFailed("決勝トーナメントの配置を初期化できなかったため、予選の結果の修正を中止しました。通信状況を確認して、もう一度お試しください。");
       return;
     }
 
@@ -5689,24 +5746,27 @@ export default function App() {
       return;
     }
 
-    const updated = matches.map(m => m.id === matchId ? {
+    setMatches(prev => prev.map(m => m.id === matchId ? {
       ...m,
       team1Score: null,
       team2Score: null,
       gameScores: [],
       forfeitWinnerId: winnerId,
       status: 'completed'
-    } : m);
-    setMatches(updated);
+    } : m));
 
     if (isSupabaseConfigured) {
-      await supabase.from('matches').update({
+      const { error } = await supabase.from('matches').update({
         team1_score: null,
         team2_score: null,
         game_scores: [],
         forfeit_winner_id: winnerId,
         status: 'completed'
       }).eq('id', matchId);
+      if (error && isLeagueCorrection) {
+        showLeagueChangeFailed("予選の結果の修正を保存できませんでした。通信状況を確認して、もう一度お試しください。");
+        return;
+      }
     }
 
     if (targetMatch.courtNumber !== null) {
@@ -5726,7 +5786,7 @@ export default function App() {
 
     setScoreModal(null);
 
-    const changeNote = getTournamentChangeNote(tournamentChange);
+    const changeNote = needsInit ? `【${targetMatch.cls}】の${leagueImpact.texts.join('、')}も初期化しました。` : getTournamentChangeNote(tournamentChange);
     setDialog({
       title: "棄権処理完了",
       message: (
@@ -5740,6 +5800,9 @@ export default function App() {
       onClose: () => setDialog(null)
     });
   };
+
+  drawActionRef.current.saveScore = handleSaveScore;
+  drawActionRef.current.forfeit = handleForfeitMatch;
 
   // 棄権処理は取り返しがつきにくいため、確定前に必ず確認ダイアログを挟む
   const confirmForfeitMatch = (match, loserId) => {
@@ -5934,15 +5997,10 @@ export default function App() {
     return !!(finalMatch && finalMatch.status === 'completed');
   };
 
-  // 決勝の対戦カードが「未実施」より先（コール済〜完了）まで進んでいるか。
-  // この状態になった後に予選の試合結果を修正すると、既にグループ順位→決勝トーナメントの
-  // 枠へ反映済みの内容と食い違いが生じてしまうため、予選のスコア修正を禁止する基準として使う
-  const isFinalCalled = (cls) => {
-    const finalSlots = getFinalRoundSlots(cls);
-    if (!finalSlots) return false;
-    const finalMatch = matches.find(m => m.id === `T-${cls}-${finalSlots[0]}-${finalSlots[1]}`);
-    return !!(finalMatch && finalMatch.status !== 'waiting');
-  };
+  // 決勝トーナメントの試合のうち、既に始まっている（コートに配置、または結果が入力されている）もの。無ければundefined。
+  // 始まった後に予選の結果を変えると、決勝トーナメントの組み合わせと食い違うため、予選の修正・取り消しを禁止する基準として使う
+  const getStartedTournamentMatch = (cls) => matches.find(m =>
+    m.cls === cls && m.matchType === 'tournament' && (m.status !== 'waiting' || m.courtNumber !== null || isMatchScored(m)));
 
   // 決勝トーナメントが初期ラウンドより先へ進行しているか（＝いずれかの対戦カードが
   // 消化済み、またはコートに割り当て済みで進行中か）。
@@ -8910,9 +8968,9 @@ export default function App() {
                             <td className="p-3 text-right font-mono">{duration !== null ? `${duration.toFixed(1)}分` : '-'}</td>
                             <td className="p-3 text-center">
                               {m.status === 'completed' && (() => {
-                                const locked = m.matchType === 'league' && isFinalCalled(m.cls);
+                                const locked = m.matchType === 'league' && !!getStartedTournamentMatch(m.cls);
                                 return locked ? (
-                                  <span className="text-xs text-gray-400 font-bold" title={`【${m.cls}】は決勝の対戦カードが既にコール済のため、予選の試合結果は修正できません。`}>修正不可</span>
+                                  <span className="text-xs text-gray-400 font-bold" title={`【${m.cls}】は決勝トーナメントの試合が始まっているため、予選の試合結果は修正できません。`}>修正不可</span>
                                 ) : (
                                   <button
                                     onClick={() => openScoreModal(m)}
@@ -9376,7 +9434,7 @@ export default function App() {
                       ['ドロー編成', '予選リーグのグループ分けと、決勝トーナメントの枠配置・対戦カード生成を行います。予選リーグのグループ分けでは、「未割り当て」の列は左に固定され、グループを横スクロールしても常に表示されます（スマートフォンの幅では固定しません）。組をドラッグしたまま、グループの並びの左右の端へ寄せると、その方向へ横スクロールします。未受付の組も含めて組み合わせを作成でき（未受付の組には「未受付」と表示）、組のカードにはペア名・所属（2行）と、同じ所属から複数ペアが出る場合のクラブ内順位（◯番手）が表示されます。印刷は「リーグ戦表」「リーグ戦表(勝敗付)」「トーナメント表」の各ボタンからA4横で行えます（リーグ戦表の右下には、参加者が進行状況・対戦表を見られるポータルのQRコードが「進行状況・対戦表はコチラ」の見出しつきで印刷されます）（トーナメント表は用紙いっぱいに大きく印刷されます）。自動ランダム振り分けは1グループ4組を標準にグループ数を決めます（例：8組→2グループ、12組→3グループ）。予選は最大8グループ、決勝トーナメントは最大16枠に対応しており、予選順位からの自動反映では、枠が余って不戦勝（1回戦の免除）が出る場合、予選の成績（勝率→1試合あたりの得失点差→1試合あたりの総得点の順）が上位の組から優先して免除されます（グループごとに組数が違うため、勝ち数ではなく率で比べます）。5〜8グループでは、同じグループの2組が準決勝より前に当たらない範囲で、1位・2位それぞれの成績順にできるだけ近い配置にします。進出条件を「3位まで」にした部（進出組数が16組以内＝5グループまで）は、1位・2位・3位それぞれの成績順をシード順にして、同様に、同じグループの組が準決勝より前に当たらない範囲で、成績順に近い配置にします（1グループだけの場合は、3組が必ず当たるため、できるだけ後の回戦にします）。自動で配置したあとでも、手動で自由に変更できます（下の「決勝トーナメントの枠を手動で変えたい」を参照）。'],
                       ['シミュレーション', '現在の進行状況から、残り試合数や大会終了予定時刻をリアルタイムに試算します。画面の右端に1ゲームの時間（マスタ設定の値）が表示され、「計算値」ボタンを押すと、これまでの試合の実績（試合受付〜スコア入力の時間÷行ったゲーム数）から計算した値に置き換えて試算します（「設定値に戻す」で戻ります。マスタ設定は変わりません）。1試合の時間は、この1ゲームの時間（通常はマスタ設定の「1ゲームの平均所要時間」）に、試合ルール（クラスごとの予選・決勝）のゲーム数をかけて計算します（1ゲームのみ＝1、2セット先取＝2.5（2〜3ゲームの平均）、3ゲーム＝3。点数の違いは考えません）。基準時間は「手動」と「自動」から選べます。手動は、最初は試合開始時刻で、入力して変更でき、時間が経っても変わりません。自動は、現在の時刻になり、時間の経過に合わせて更新されます（手動に戻すと、手動の値に戻ります）。マスタ設定の昼休み時間帯を考慮するほか、決勝トーナメントは前の回戦の結果が出ないと次に進めない「勝ち上がり待ち」も加味して算出します（コート数を増やしても、この待ち時間より早くは終わりません）。決勝トーナメントの試合数は、終わった試合を差し引き、不戦勝の枠は数えません。3位決定戦は、対戦カードを生成すると数えます。「コートの使い方」で「コート固定」を選ぶと、各クラスがマスタ設定の「クラス別メインコート」だけを使う場合の、クラスごとの所要時間と終了予定、全体の終了予定（最も時間のかかるクラス）を確認できます。共用・固定のどちらも、コートが空くたびに次の試合を入れる形で数え、同じ組は2面で同時に試合できないことと、決勝トーナメントは前の試合の勝者が決まるまで次の試合を始められないことを考えます。メインコートの無いクラスは、どのクラスのメインコートでもないコートを一緒に使います（そのコートも無いと算出できません）。'],
                       ['コート進行・スコア', '各コートへの対戦カード割り当て、試合状況（コール・受付・進行中・完了）の管理、ゲーム別スコア入力・棄権（不戦勝）処理、公式スコアシートの印刷を行います。コールのあと「コール完了（試合受付へ）」を押すと「スコアシートを印刷しますか？」と確認が出て、「はい」を選んだときだけ印刷の画面が開きます（「いいえ」なら印刷せずに進みます）。画面上部の「スコアシート(白紙)印刷」から、選手名等を空欄にした手書き用スコアシートを印刷することもできます。パソコンなどの広い画面では、「コート配置状況」は画面の上部に固定され、下の優先対戦リストをスクロールしても、コートが見えたままになります（画面の高さに収まらないときは、コートの枠の中でスクロールします）。下の「優先対戦リスト」は、両ペアとも受付済で空いている試合が上に並びます。試合結果を入力すると、そのコートで続けて試合できる組（同じクラスの試合を優先し、直前の勝者・敗者＝次の審判予定のペアを含まない試合）が先頭に「第〇コート向け」と表示されます。複数のコートで結果が入っているときは、結果が入力された順に上から並びます。未受付のペアを含む試合や、他のコートで使用中の試合は後ろに下がります。'],
-                      ['試合結果明細', '全試合の結果・状態を一覧表示し、試合受付〜スコア入力の実績所要時間と、行ったゲーム数から、1ゲームの平均時間を算出してマスタ設定へ反映できます。完了済みの試合は一覧から直接「スコア修正」ボタンでスコアを修正でき、順位表・決勝トーナメントへも自動的に反映されます。'],
+                      ['試合結果明細', '全試合の結果・状態を一覧表示し、試合受付〜スコア入力の実績所要時間と、行ったゲーム数から、1ゲームの平均時間を算出してマスタ設定へ反映できます。完了済みの試合は一覧から直接「スコア修正」ボタンでスコアを修正でき、順位表へ自動的に反映されます（予選を修正すると、確認のうえで、そのクラスの決勝トーナメントの配置を初期化します。決勝トーナメントが始まっているクラスの予選は修正できません）。'],
                       ['結果PDF', '各クラスの優勝・準優勝（3位決定戦を実施した場合は3位も）を、新聞社等への掲載用にA4形式でまとめます。ブラウザの印刷機能からPDF保存できます。'],
                       ['表彰状', '決勝が終了した各クラスの優勝・準優勝（3位決定戦を実施した場合は3位も。準決勝の片方が不戦勝で、負けた組が1組だけのときは、3位決定戦なしでその組が3位）の表彰状を自動生成します（バドミントン記念柄はA4縦向き、それ以外はA4横向き）。ペアの2人にそれぞれ渡すため、「印刷 / PDF保存」と「本印刷」では同じ表彰状を2部ずつ出力します（印刷の画面の部数は1のままにしてください）。「ベース印刷」は1部（1枚）だけ出力するので、必要な枚数を印刷の画面の部数で指定してください。今回の大会では、バドミントン記念柄の「印刷 / PDF保存」はロックしています（🔒の表示。「ベース印刷」と「本印刷」を使ってください）。発行団体名・代表者名はマスタ設定の「表彰状設定」で変更できます。バドミントン記念柄では、「ベース印刷（名前等なし）」でクラス名・入賞名・選手名・所属名を抜いた用紙だけを先に印刷しておき、その用紙に「本印刷（名前等のみ）」で、抜いた項目だけを重ねて印刷することもできます。背景のグラフィックは、印刷の設定にかかわらず印刷されます。印鑑は、マスタ設定で印影画像をアップロードしたときだけ印刷されます（未登録の場合は何も印刷されません）。'],
                       ['データ管理', 'テストデータ生成、データのバックアップ／復元、試合結果や全データの初期化を行います。「表彰状テスト」では、予選・決勝トーナメントを実際に進行させなくても、選択したクラスの決勝結果をランダムなダミーデータで作成し、表彰状のデザイン確認ができます。「データベースの切替（本番 / テスト）」では、この端末だけ本番DBとテストDBを切り替えられます（詳しくは下の「よくある操作・困ったときは」をご覧ください）。'],
@@ -9472,7 +9530,7 @@ export default function App() {
                  <h4 className="font-extrabold text-xl text-gray-800 mb-4 flex items-center gap-2">⑦ よくある操作・困ったときは</h4>
                  <div className="space-y-3">
                     {[
-                      ['スコアを間違えて入力してしまった', '該当試合の「スコア修正」ボタンからいつでもゲーム別に修正できます。「コート進行・スコア」画面のほか、「試合結果明細」画面の各行からも同じボタンで修正できます。ただし、その予選試合のクラスで決勝の対戦カードが既にコール済（〜完了）の場合は、順位表・決勝トーナメントの枠との食い違いを防ぐため予選の修正はできません（ボタンが「修正不可」と表示されます）。予選の結果を取り消す（スコア解除・戻る）と、そのクラスの決勝トーナメントの枠と対戦カード、同じグループの抽選などで決めた順位も、確認のうえで初期化します（決勝トーナメントの試合が1つでも始まっていると、予選の結果は取り消せません）。決勝トーナメントの試合は、点数だけの修正はいつでもできます。勝敗が変わる修正や取り消しは、後の試合（次の回戦・3位決定戦）が待機中の場合だけできます。勝者を変えると後の対戦カードの出場組が入れ替わり、取り消すと後の対戦カードが削除されるため、結果を入力し直してから対戦カードを生成し直してください。'],
+                      ['スコアを間違えて入力してしまった', '該当試合の「スコア修正」ボタンからいつでもゲーム別に修正できます。「コート進行・スコア」画面のほか、「試合結果明細」画面の各行からも同じボタンで修正できます。ただし、その予選試合のクラスで決勝トーナメントの試合が1つでも始まっている（コートに配置、または結果が入力されている）場合は、組み合わせとの食い違いを防ぐため、予選の修正はできません（試合結果明細では「修正不可」と表示されます）。まだ始まっていなければ、予選の点数を変えるときに、そのクラスの決勝トーナメントの配置を初期化してよいかを確認し、OKなら枠・対戦カード・同じグループの抽選などで決めた順位を初期化して保存します（修正後に、配置と対戦カードの生成をやり直してください）。予選の結果を取り消す（スコア解除・戻る）と、そのクラスの決勝トーナメントの枠と対戦カード、同じグループの抽選などで決めた順位も、確認のうえで初期化します（決勝トーナメントの試合が1つでも始まっていると、予選の結果は取り消せません）。決勝トーナメントの試合は、点数だけの修正はいつでもできます。勝敗が変わる修正や取り消しは、後の試合（次の回戦・3位決定戦）が待機中の場合だけできます。勝者を変えると後の対戦カードの出場組が入れ替わり、取り消すと後の対戦カードが削除されるため、結果を入力し直してから対戦カードを生成し直してください。'],
                       ['当日急にペア（選手）が変わった', 'エントリー管理の「編集」で氏名・所属を変更して保存すれば、グループ分け・対戦カード・決勝トーナメント表・コートの審判表示などへそのまま反映されます（作り直し不要）。受付期間終了後でも、管理者による編集は可能です。'],
                       ['グループ分けをやり直したい', 'そのクラスの試合がまだ1つも始まっていなければ、組をドラッグ／タップで別グループへ移動するか、「組を自動ランダム振り分け」を押すと、確認のうえで対戦カードを作り直します（対戦カードがまだ無いときは、確認は出ません）。コートに置いた・結果が入った試合が1つでもあるクラスは、結果保護のため変更できません。欠場する組は「棄権」で処理してください。'],
                       ['決勝トーナメントの枠（組み合わせ・不戦勝の組）を手動で変えたい', 'ドロー編成の「決勝トーナメント」タブでは、自動配置（「予選順位からトーナメント位置を自動初期反映」）と手動配置のどちらでもできます。手動では、予選が終わると、左の「未配置」に並ぶ決勝進出組を、ドラッグ（またはタップして枠をタップ）して、自由に配置できます（自動のボタンを押さずに、最初から手動で配置しても構いません）。自動で入った配置を、あとから手動で変えることもできます。埋まっている枠へ置くと、元にいた組は「未配置」に戻ります（入れ替えは2回の操作です）。決勝トーナメントの対戦カードを作成済みでも、まだ試合が始まっていなければ、枠を変えたときに確認画面が出て、対戦カードを新しい配置で作り直します（試合番号も振り直されます）。コートに置いた・結果が入った試合が1つでもあるクラスは、枠を変更できません。「予選順位からトーナメント位置を自動初期反映」を押し直した場合も、未開始なら対戦カードを作り直します。未配置の決勝進出組が残ったまま「決勝トーナメント対戦カードを生成」を押すと、確認画面が出ます。'],

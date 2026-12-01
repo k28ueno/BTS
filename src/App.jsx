@@ -29,9 +29,9 @@ const isTestDb = isSupabaseConfigured && readIsTestDb();
 let dbWriteErrorHandler = null;
 // 書き込みが成功したことの通知先。他の端末へ「更新した」と知らせて、すぐ取り直してもらうために使う
 let dbWriteSuccessHandler = null;
-// 試合・エントリーへの書き込みの状況。pending＝まだ終わっていない書き込み／version＝書き込みを始めた回数。
+// 試合・エントリー・設定への書き込みの状況。pending＝まだ終わっていない書き込み／version＝書き込みを始めた回数。
 // DBの状態を確かめる前に自分の書き込みが終わるのを待つためと、書き込みと入れ違いになった古い取得結果を見分けるために使う
-const dbWrites = { matches: { pending: new Set(), version: 0 }, entries: { pending: new Set(), version: 0 } };
+const dbWrites = Object.fromEntries(['matches', 'entries', 'settings'].map(table => [table, { pending: new Set(), version: 0 }]));
 const beginDbWrite = (table) => {
   const state = dbWrites[table];
   if (!state) return () => {};
@@ -293,6 +293,81 @@ const SETTINGS_COLUMNS = [
   'sponsors', 'classes', 'courts', 'maincourts', 'fees', 'advancementcondition', 'avgmatchduration',
   'lunchbreakstart', 'lunchbreakend', 'adminidletimeoutminutes', 'matchrules'
 ].join(',');
+
+// 設定の項目。column＝DBの列／keys＝画面で使うときの名前／label＝案内に使う名前
+const SETTINGS_FIELDS = [
+  { column: 'title', keys: ['title'], label: '大会名' },
+  { column: 'date', keys: ['date'], label: '開催日' },
+  { column: 'timeopen', keys: ['timeOpen'], label: '開館時間' },
+  { column: 'timereception', keys: ['timeReception'], label: '受付開始' },
+  { column: 'timestart', keys: ['timeStart'], label: '試合開始' },
+  { column: 'venue', keys: ['venue'], label: '会場' },
+  { column: 'entrystartdate', keys: ['entryStartDate'], label: 'エントリー受付開始日' },
+  { column: 'deadline', keys: ['deadline'], label: '申込締切' },
+  { column: 'notes', keys: ['notes'], label: '注意事項' },
+  { column: 'announcement', keys: ['announcement'], label: 'お知らせ' },
+  { column: 'contactphone', keys: ['contactPhone'], label: '問い合わせ先電話番号' },
+  { column: 'orgname', keys: ['orgName'], label: '表彰状の主催者名' },
+  { column: 'chiefname', keys: ['chiefName'], label: '表彰状の代表者名' },
+  { column: 'sealimageurl', keys: ['sealImageUrl'], label: '印鑑画像' },
+  { column: 'certtemplate', keys: ['certTemplate'], label: '表彰状のデザイン' },
+  { column: 'certfont', keys: ['certFont'], label: '表彰状の書体' },
+  { column: 'sponsors', keys: ['sponsors'], label: '協賛企業' },
+  { column: 'classes', keys: ['classes'], label: '出場クラス' },
+  { column: 'courts', keys: ['courts'], label: 'コート数' },
+  { column: 'maincourts', keys: ['mainCourts'], label: 'クラス別メインコート' },
+  { column: 'fees', keys: ['fees'], label: '参加費の区分' },
+  { column: 'advancementcondition', keys: ['advancementCondition', 'advancementByClass'], label: '決勝トーナメント進出条件' },
+  { column: 'avgmatchduration', keys: ['avgGameDuration'], label: '1ゲームの平均所要時間' },
+  { column: 'lunchbreakstart', keys: ['lunchBreakStart'], label: '昼休みの開始' },
+  { column: 'lunchbreakend', keys: ['lunchBreakEnd'], label: '昼休みの終了' },
+  { column: 'adminidletimeoutminutes', keys: ['adminIdleTimeoutMinutes'], label: '自動ログオフまでの時間' },
+  { column: 'matchrules', keys: ['matchRules'], label: '試合ルール' }
+];
+// 中身が同じなら同じ文字列になるようにする（DBから読むと、項目の並び順が変わることがあるため）
+const stableStringify = (value) => JSON.stringify(value, (key, v) => (
+  v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v
+));
+const isSameSetting = (a, b, field) => field.keys.every(k => stableStringify(a[k] ?? null) === stableStringify(b[k] ?? null));
+const getChangedSettings = (a, b) => SETTINGS_FIELDS.filter(field => !isSameSetting(a, b, field));
+// fieldsの項目だけをsourceから取り、残りはbaseのままの設定を返す
+const pickSettings = (base, source, fields) => {
+  const next = { ...base };
+  fields.forEach(field => field.keys.forEach(k => { next[k] = source[k]; }));
+  return next;
+};
+const settingsRowToConfig = (data) => ({
+  title: data.title,
+  date: data.date,
+  timeOpen: data.timeopen,
+  timeReception: data.timereception,
+  timeStart: data.timestart,
+  venue: data.venue,
+  entryStartDate: data.entrystartdate || '',
+  deadline: data.deadline,
+  notes: data.notes,
+  announcement: data.announcement || '',
+  contactPhone: data.contactphone || '',
+  orgName: data.orgname || '紀北町体育協会',
+  chiefName: data.chiefname || '',
+  sealImageUrl: data.sealimageurl || '',
+  certTemplate: data.certtemplate || 'simple',
+  certFont: data.certfont || 'gothic',
+  sponsors: data.sponsors || [],
+  classes: data.classes || ['1部', '2部', '3部', '4部'],
+  courts: data.courts || 8,
+  mainCourts: data.maincourts || {},
+  fees: data.fees || { '一般': 4000, '高校生まで': 2000 },
+  ...parseAdvancement(data.advancementcondition),
+  avgGameDuration: data.avgmatchduration || 15,
+  lunchBreakStart: data.lunchbreakstart || '',
+  lunchBreakEnd: data.lunchbreakend || '',
+  adminIdleTimeoutMinutes: data.adminidletimeoutminutes ?? DEFAULT_ADMIN_IDLE_TIMEOUT_MINUTES, // 0は「ログオフしない」
+  matchRules: data.matchrules || {}
+});
+const configToSettingsRow = (config) => Object.fromEntries(SETTINGS_FIELDS.map(field => [
+  field.column, field.column === 'advancementcondition' ? serializeAdvancement(config) : config[field.keys[0]]
+]));
 
 // 参加者向け画面（管理者ログイン前）で取得するエントリーの項目。連絡先・メール・パスワード・参加費区分は
 // 参加者向け画面では使わないため含めない（管理者ログイン後だけ全項目を取得する）
@@ -896,6 +971,11 @@ export default function App() {
     adminIdleTimeoutMinutes: DEFAULT_ADMIN_IDLE_TIMEOUT_MINUTES,
     matchRules: {} // { [クラス名]: { league: {gamesToWin, games:[{points,maxPoints,deuce}]}, tournament: {...} } }。未設定のクラス/ラウンドは既定値を使用
   });
+  // 設定画面で編集中の値。configは保存済みの（実際に効いている）設定で、編集中の値は「設定を保存」するまで効かせない
+  const [settingsDraft, setSettingsDraft] = useState(config);
+  const settingsDraftRef = useRef(settingsDraft); // 定期取得など、古い画面の処理からも最新の編集中の値を読めるようにする
+  settingsDraftRef.current = settingsDraft;
+  const settingsBaseRef = useRef(null); // 編集を始めたときの（読み込んだ時点の）設定。これと違う項目が「編集中」
   // 出場クラスは「クラス名（例:1部）」＋「シングル/ダブルス」の行の並びとして編集する。
   // 実データ（config.classes）は従来通り「1部ダブルス」のような結合済み文字列の配列のまま
   // 保持し、この行データは編集フォーム専用の表示用ステートとして別途持つ
@@ -904,7 +984,7 @@ export default function App() {
   // config.classes（「1部ダブルス」のような結合済み文字列の配列）を作り直す
   const applyClassRows = (rows) => {
     setClassRows(rows);
-    setConfig(prev => ({ ...prev, classes: rows.map(r => `${r.base.trim()}${r.type}`) }));
+    setSettingsDraft(prev => ({ ...prev, classes: rows.map(r => `${r.base.trim()}${r.type}`) }));
   };
   const updateClassRow = (idx, field, value) => {
     applyClassRows(classRows.map((r, i) => i === idx ? { ...r, [field]: value } : r));
@@ -920,7 +1000,7 @@ export default function App() {
   // 「クラス間でコートが重複しない」運用を保つため、ONにした際は他クラスの
   // 同じコート番号を自動的に外す（チェックボックスの表示だけで排他制御する）
   const toggleMainCourt = (cls, courtNum) => {
-    setConfig(prev => {
+    setSettingsDraft(prev => {
       const mainCourts = { ...(prev.mainCourts || {}) };
       Object.keys(mainCourts).forEach(c => {
         if (c !== cls) mainCourts[c] = (mainCourts[c] || []).filter(n => n !== courtNum);
@@ -935,8 +1015,8 @@ export default function App() {
 
   // 各クラスの受付組数に比例して、コートを大まかに自動配分する（あくまで初期値の目安で、後から手動調整できる）
   const autoAssignMainCourts = () => {
-    const classes = config.classes;
-    const totalCourts = config.courts;
+    const classes = settingsDraft.classes;
+    const totalCourts = settingsDraft.courts;
     if (classes.length === 0 || totalCourts < 1) return;
     const counts = classes.map(cls => entries.filter(e => e.cls === cls).length || 1);
     const total = counts.reduce((a, b) => a + b, 0);
@@ -956,7 +1036,7 @@ export default function App() {
       mainCourts[cls] = [];
       for (let k = 0; k < allocations[i] && courtNum <= totalCourts; k++) { mainCourts[cls].push(courtNum); courtNum++; }
     });
-    setConfig(prev => ({ ...prev, mainCourts }));
+    setSettingsDraft(prev => ({ ...prev, mainCourts }));
   };
   // 協賛企業のカンマ区切り入力欄は、config側の配列（split/trim/filter済み）を
   // そのままvalueに戻すと、入力途中の半角カンマや末尾の空要素が確定前に消えてしまい
@@ -1110,9 +1190,9 @@ export default function App() {
   // ----------------------------------------------------------------
 
   // クラス×ラウンド（予選/決勝）の試合ルールを返す。マスタ未設定なら既定値にフォールバックする
-  const getMatchRule = (cls, matchType) => {
+  const getMatchRule = (cls, matchType, source = config) => {
     const fallback = matchType === 'tournament' ? DEFAULT_TOURNAMENT_MATCH_RULE : DEFAULT_LEAGUE_MATCH_RULE;
-    const rule = config.matchRules && config.matchRules[cls] && config.matchRules[cls][matchType];
+    const rule = source.matchRules && source.matchRules[cls] && source.matchRules[cls][matchType];
     if (!rule || !Array.isArray(rule.games) || rule.games.length === 0 || !rule.gamesToWin) return fallback;
     return rule;
   };
@@ -2040,7 +2120,6 @@ export default function App() {
   }, []);
 
   // 複数端末で別々のコートを操作していても表示がズレないよう、エントリー・試合状況を定期的にバックグラウンド再取得する
-  // （設定はここでは対象外：編集中のマスタ設定フォームを上書きしてしまうため）
   useEffect(() => {
     if (!isSupabaseConfigured) return;
     const interval = setInterval(() => {
@@ -2053,9 +2132,8 @@ export default function App() {
       if (channel && channel.state === 'joined' && tick % 2 !== 0) return;
       fetchEntries();
       fetchMatches();
-      // 設定（お知らせ・日程・ルールなど）は、参加者の画面だけ約1分ごとに取り直す
-      // （管理者は編集中のマスタ設定フォームを上書きしないよう対象外）
-      if (tick % 4 === 0 && !adminLoggedInRef.current) fetchSettings(true);
+      // 設定（お知らせ・日程・ルールなど）は、約1分ごとに取り直す（マスタ設定で編集中の項目は、編集中の値を残す）
+      if (tick % 4 === 0) fetchSettings(true);
     }, 15000);
     return () => clearInterval(interval);
   }, []);
@@ -2067,7 +2145,7 @@ export default function App() {
       if (document.visibilityState !== 'visible') return;
       fetchEntries();
       fetchMatches();
-      if (!adminLoggedInRef.current) fetchSettings(true);
+      fetchSettings(true);
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
@@ -2078,6 +2156,7 @@ export default function App() {
   useEffect(() => {
     adminLoggedInRef.current = isAdminLoggedIn;
     if (isAdminLoggedIn || wasAdminLoggedInRef.current) fetchEntries();
+    if (isAdminLoggedIn) fetchSettings(true); // ログインした時点の最新の設定にする
     wasAdminLoggedInRef.current = isAdminLoggedIn;
   }, [isAdminLoggedIn]);
 
@@ -2228,7 +2307,7 @@ export default function App() {
         pendingTables.clear();
         if (tables.includes('entries')) fetchEntries();
         if (tables.includes('matches')) fetchMatches();
-        if (tables.includes('settings') && !adminLoggedInRef.current) fetchSettings(true);
+        if (tables.includes('settings')) fetchSettings(true);
       }, 300);
     });
 
@@ -2288,54 +2367,52 @@ export default function App() {
     return () => window.removeEventListener('dragover', handleWindowDragOver);
   }, []);
 
+  // 読み込んだ設定を反映する。設定画面で編集中の（まだ保存していない）項目は、編集中の値を残す
+  const applyLoadedSettings = (loaded) => {
+    const base = settingsBaseRef.current;
+    const draft = settingsDraftRef.current;
+    const edited = base ? getChangedSettings(draft, base) : [];
+    const isEdited = (column) => edited.some(field => field.column === column);
+    // 編集中の項目の「編集を始めたときの値」は残し、保存するときに、他の端末で変わっていないかを調べる
+    settingsBaseRef.current = base ? pickSettings(loaded, base, edited) : loaded;
+    settingsDraftRef.current = pickSettings(loaded, draft, edited);
+    setConfig(loaded);
+    setSettingsDraft(settingsDraftRef.current);
+    if (!isEdited('classes')) setClassRows(prev => (
+      JSON.stringify(prev.map(r => `${r.base.trim()}${r.type}`)) === JSON.stringify(loaded.classes) ? prev : loaded.classes.map(parseClassSuffix)
+    ));
+    if (!isEdited('sponsors')) setSponsorsText(prev => (
+      JSON.stringify(prev.split(/[,、，]/).map(t => t.trim()).filter(Boolean)) === JSON.stringify(loaded.sponsors) ? prev : loaded.sponsors.join(',')
+    ));
+  };
+  // 設定を丸ごと入れ替える（復元など）。編集中の値も捨てる
+  const replaceAllSettings = (next) => {
+    settingsBaseRef.current = null;
+    applyLoadedSettings(next);
+  };
+
   // background=trueは、参加者の画面が表示中の状態（選択中のクラスや入力途中のフォーム）を保ったまま、
   // 設定（お知らせ・日程・ルールなど）だけを最新にする
   // 返り値：読み込めたらtrue（DBに接続していない場合は、初期値で動作するためtrue）
   const fetchSettings = async (background = false) => {
     if (!isSupabaseConfigured) return true;
     try {
+      const isOutdated = startReadGuard('settings');
       const { data, error } = await supabase.from('settings').select(SETTINGS_COLUMNS).eq('id', 1).maybeSingle();
       if (data && !error) {
-        const loadedConfig = {
-          title: data.title,
-          date: data.date,
-          timeOpen: data.timeopen,
-          timeReception: data.timereception,
-          timeStart: data.timestart,
-          venue: data.venue,
-          entryStartDate: data.entrystartdate || '',
-          deadline: data.deadline,
-          notes: data.notes,
-          announcement: data.announcement || '',
-          contactPhone: data.contactphone || '',
-          orgName: data.orgname || '紀北町体育協会',
-          chiefName: data.chiefname || '',
-          sealImageUrl: data.sealimageurl || '',
-          certTemplate: data.certtemplate || 'simple',
-          certFont: data.certfont || 'gothic',
-          sponsors: data.sponsors || [],
-          classes: data.classes || ['1部', '2部', '3部', '4部'],
-          courts: data.courts || 8,
-          mainCourts: data.maincourts || {},
-          fees: data.fees || { '一般': 4000, '高校生まで': 2000 },
-          ...parseAdvancement(data.advancementcondition),
-          avgGameDuration: data.avgmatchduration || 15,
-          lunchBreakStart: data.lunchbreakstart || '',
-          lunchBreakEnd: data.lunchbreakend || '',
-          adminIdleTimeoutMinutes: data.adminidletimeoutminutes ?? DEFAULT_ADMIN_IDLE_TIMEOUT_MINUTES, // 0は「ログオフしない」
-          matchRules: data.matchrules || {}
-        };
-        setConfig(loadedConfig);
+        // 取得の間に設定を保存した場合、保存する前の古い内容のことがあるため、捨てて取り直す
+        if (background && isOutdated()) { scheduleRefetch('settings', 400, () => fetchSettings(true)); return true; }
+        const loadedConfig = settingsRowToConfig(data);
+        applyLoadedSettings(loadedConfig);
         if (background) {
           const firstClass = loadedConfig.classes && loadedConfig.classes[0];
           if (firstClass) {
             setSelectedClass(prev => (loadedConfig.classes.includes(prev) ? prev : firstClass));
+            setDrawClass(prev => (loadedConfig.classes.includes(prev) ? prev : firstClass));
             setEntryForm(prev => (loadedConfig.classes.includes(prev.cls) ? prev : { ...prev, cls: firstClass }));
           }
           return true;
         }
-        setClassRows(loadedConfig.classes.map(parseClassSuffix));
-        setSponsorsText(loadedConfig.sponsors.join(','));
         const defaultTime = formatHHMM(loadedConfig.timeStart);
         setSimCurrentTime(defaultTime);
 
@@ -2630,7 +2707,7 @@ export default function App() {
   const setMatchRuleFormat = (cls, matchType, formatValue) => {
     const gamesToWin = formatValue === '1' ? 1 : 2;
     const forceAllGames = formatValue === '3f';
-    setConfig(prev => {
+    setSettingsDraft(prev => {
       const fallback = matchType === 'tournament' ? DEFAULT_TOURNAMENT_MATCH_RULE : DEFAULT_LEAGUE_MATCH_RULE;
       const current = (prev.matchRules && prev.matchRules[cls] && prev.matchRules[cls][matchType]) || fallback;
       const neededGames = gamesToWin * 2 - 1;
@@ -2651,7 +2728,7 @@ export default function App() {
   // 試合ルール設定：指定ゲームの点数・MAX点数・デュース有無を変更する。
   // MAX点数は点数以上を必須とするため、矛盾する入力は自動的に補正する
   const updateMatchRuleGame = (cls, matchType, gameIndex, patch) => {
-    setConfig(prev => {
+    setSettingsDraft(prev => {
       const fallback = matchType === 'tournament' ? DEFAULT_TOURNAMENT_MATCH_RULE : DEFAULT_LEAGUE_MATCH_RULE;
       const current = (prev.matchRules && prev.matchRules[cls] && prev.matchRules[cls][matchType]) || fallback;
       const games = current.games.map((g, i) => {
@@ -2690,7 +2767,7 @@ export default function App() {
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, width, height);
-        setConfig(prev => ({ ...prev, sealImageUrl: canvas.toDataURL('image/png') }));
+        setSettingsDraft(prev => ({ ...prev, sealImageUrl: canvas.toDataURL('image/png') }));
       };
       img.src = ev.target.result;
     };
@@ -2701,7 +2778,7 @@ export default function App() {
   // 枠数は進出条件から決まるため、対戦カードや枠があるのに条件を変えると、トーナメント表が崩れる。
   // 返り値：carried＝改名した部に引き継ぐ条件／locked＝決勝が始まっていて変えられない部／
   // toInit＝始まっていないが、枠や対戦カードの初期化が必要な部。確認できなければnull
-  const checkAdvancementChange = async (prevSettings, renameMap) => {
+  const checkAdvancementChange = async (prevSettings, renameMap, config) => {
     const saved = parseAdvancement(prevSettings.advancementcondition);
     const carried = {};
     const changed = [];
@@ -2748,154 +2825,178 @@ export default function App() {
     return false;
   };
 
-  const handleSaveSettings = async (initConfirmed = false) => {
-    if (isSupabaseConfigured) {
-      // 出場クラス名を変更した場合、既存のエントリー・試合に保存済みの cls が
-      // 旧クラス名のまま残ってしまうため、同じ並び順の項目を「改名」とみなして追従させる
-      const { data: prevSettings, error: prevError } = await supabase.from('settings').select('classes,advancementcondition').eq('id', 1).maybeSingle();
-      // 保存済みのクラスを確認できないまま保存すると、エントリーのクラス名が追従できなくなるため、中止する
-      if (prevError || !prevSettings) {
-        setDialog({ title: "設定を保存できません", message: "現在の設定を確認できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
-        return;
-      }
-      const oldClasses = prevSettings.classes || [];
-      const renameMap = planClassRename(oldClasses, config.classes);
-      // 改名ではなく一覧から無くなるクラスに、エントリーや試合が残っている場合は保存しない（画面に表示されなくなるため）
-      const renamedNames = new Set(renameMap.map(([oldName]) => oldName));
-      const lostClasses = oldClasses.filter(name => !config.classes.includes(name) && !renamedNames.has(name) &&
-        (entries.some(e => e.cls === name) || matches.some(m => m.cls === name)));
-      if (lostClasses.length > 0) {
-        setDialog({
-          title: "設定を保存できません",
-          message: `出場クラス【${lostClasses.join('】【')}】には、エントリーまたは試合があるため、削除できません。クラス名を変える場合は、クラスの追加・削除とは分けて、名前だけを変えて保存してください。`,
-          onClose: () => setDialog(null)
-        });
-        return;
-      }
+  // 保存する値に誤りがあれば、その内容を返す（無ければnull）
+  const getSettingsError = (draft) => {
+    const classes = draft.classes || [];
+    if (classes.length === 0) return '出場クラスを1つ以上登録してください。';
+    if (classRows.some(r => !r.base.trim())) return '出場クラスに、名前が空のものがあります。名前を入力するか、ゴミ箱のボタンで削除してください。';
+    const duplicated = [...new Set(classes.filter((name, i) => classes.indexOf(name) !== i))];
+    if (duplicated.length > 0) return `出場クラス【${duplicated.join('】【')}】が重複しています。別の名前にするか、片方を削除してください。`;
+    return null;
+  };
 
-      // 決勝トーナメントが始まっている部の進出条件は、変えられない
-      const advancement = await checkAdvancementChange(prevSettings, renameMap);
-      if (!advancement) {
-        setDialog({ title: "設定を保存できません", message: "決勝トーナメントの状況を確認できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
-        return;
-      }
-      if (advancement.locked.length > 0) {
-        setConfig(prev => ({
-          ...prev,
-          advancementByClass: { ...(prev.advancementByClass || {}), ...Object.fromEntries(advancement.locked.map(c => [c.cls, c.savedCondition])) }
-        }));
+  // approved：確認済みの内容 { init: 決勝の配置の初期化, overwrite: 他の端末の変更を上書きしてよい項目（列名） }
+  const handleSaveSettings = async (approved = {}) => {
+    const draft = settingsDraft;
+    const settingsError = getSettingsError(draft);
+    if (settingsError) {
+      setDialog({ title: "設定を保存できません", message: settingsError, onClose: () => setDialog(null) });
+      return;
+    }
+    if (!isSupabaseConfigured) {
+      settingsBaseRef.current = draft;
+      setConfig(draft);
+      return;
+    }
+    // 出場クラス名を変更した場合、既存のエントリー・試合に保存済みの cls が
+    // 旧クラス名のまま残ってしまうため、同じ並び順の項目を「改名」とみなして追従させる
+    const { data: prevSettings, error: prevError } = await supabase.from('settings').select(SETTINGS_COLUMNS).eq('id', 1).maybeSingle();
+    // 保存済みのクラスを確認できないまま保存すると、エントリーのクラス名が追従できなくなるため、中止する
+    if (prevError || !prevSettings) {
+      setDialog({ title: "設定を保存できません", message: "現在の設定を確認できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+      return;
+    }
+    // この画面で変えた項目だけを保存する。他の端末が変えた、別の項目は上書きしない
+    const server = settingsRowToConfig(prevSettings);
+    const base = settingsBaseRef.current || server;
+    const edited = getChangedSettings(draft, base);
+    const conflicts = edited.filter(field => !isSameSetting(server, base, field) && !isSameSetting(server, draft, field));
+    if (conflicts.some(field => !(approved.overwrite || []).includes(field.column))) {
+      setDialog({
+        title: "他の端末でも変更されています",
+        message: (
+          <div className="text-left space-y-2">
+            <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm font-bold">⚠️ 【{conflicts.map(field => field.label).join('】【')}】は、この画面で編集している間に、他の端末でも変更されました。この画面の内容で上書きしますか？</p>
+            <p className="text-sm">他の端末の変更を残す場合は、キャンセルして、画面を再読み込みしてから編集し直してください（この画面で編集中の内容は失われます）。</p>
+          </div>
+        ),
+        confirmText: "この画面の内容で上書きする",
+        confirmBg: "bg-orange-500 hover:bg-orange-600",
+        closeText: "キャンセル",
+        onConfirm: async () => { setDialog(null); await drawActionRef.current.saveSettings({ ...approved, overwrite: conflicts.map(field => field.column) }); },
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
+    const config = pickSettings(server, draft, edited); // 保存する内容
+    const oldClasses = prevSettings.classes || [];
+    const renameMap = planClassRename(oldClasses, config.classes);
+    // 改名ではなく一覧から無くなるクラスに、エントリーや試合が残っている場合は保存しない（画面に表示されなくなるため）
+    const renamedNames = new Set(renameMap.map(([oldName]) => oldName));
+    const lostClasses = oldClasses.filter(name => !config.classes.includes(name) && !renamedNames.has(name) &&
+      (entries.some(e => e.cls === name) || matches.some(m => m.cls === name)));
+    if (lostClasses.length > 0) {
+      setDialog({
+        title: "設定を保存できません",
+        message: `出場クラス【${lostClasses.join('】【')}】には、エントリーまたは試合があるため、削除できません。クラス名を変える場合は、クラスの追加・削除とは分けて、名前だけを変えて保存してください。`,
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
+
+    // 決勝トーナメントが始まっている部の進出条件は、変えられない
+    const advancement = await checkAdvancementChange(prevSettings, renameMap, config);
+    if (!advancement) {
+      setDialog({ title: "設定を保存できません", message: "決勝トーナメントの状況を確認できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+      return;
+    }
+    if (advancement.locked.length > 0) {
+      setSettingsDraft(prev => ({
+        ...prev,
+        advancementByClass: { ...(prev.advancementByClass || {}), ...Object.fromEntries(advancement.locked.map(c => [c.cls, c.savedCondition])) }
+      }));
+      setDialog({
+        title: "設定を保存できません",
+        message: `【${advancement.locked.map(c => c.cls).join('】【')}】は決勝トーナメントの試合が始まっている（コートに配置、または結果が入力されている）ため、進出条件を変更できません。進出条件を、保存されている条件（${advancement.locked.map(c => `${c.cls}：${advancementLabel(c.savedCondition)}`).join('、')}）に戻しました。他の変更を保存する場合は、もう一度「設定を保存」を押してください。`,
+        onClose: () => setDialog(null)
+      });
+      fetchEntries();
+      fetchMatches();
+      return;
+    }
+    if (advancement.toInit.length > 0) {
+      if (approved.init !== true) {
         setDialog({
-          title: "設定を保存できません",
-          message: `【${advancement.locked.map(c => c.cls).join('】【')}】は決勝トーナメントの試合が始まっている（コートに配置、または結果が入力されている）ため、進出条件を変更できません。進出条件を、保存されている条件（${advancement.locked.map(c => `${c.cls}：${advancementLabel(c.savedCondition)}`).join('、')}）に戻しました。他の変更を保存する場合は、もう一度「設定を保存」を押してください。`,
+          title: "進出条件を変更します",
+          message: (
+            <div className="text-left space-y-2">
+              <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm font-bold">⚠️ 決勝トーナメントの配置を初期化して良いですか？</p>
+              {advancement.toInit.map(c => (
+                <p key={c.cls} className="text-sm">{`【${c.cls}】対戦カード${c.cardCount}件、枠（${c.placedCount}組）`}</p>
+              ))}
+              <p className="text-sm">進出条件を変えると枠数が変わるため、上の部の配置と対戦カードを初期化します。保存した後に、配置と対戦カードの生成をやり直してください。</p>
+            </div>
+          ),
+          confirmText: "OK（初期化して保存する）",
+          confirmBg: "bg-orange-500 hover:bg-orange-600",
+          closeText: "キャンセル",
+          onConfirm: async () => { setDialog(null); await drawActionRef.current.saveSettings({ ...approved, init: true }); },
           onClose: () => setDialog(null)
         });
-        fetchEntries();
-        fetchMatches();
         return;
       }
-      if (advancement.toInit.length > 0) {
-        if (initConfirmed !== true) {
-          setDialog({
-            title: "進出条件を変更します",
-            message: (
-              <div className="text-left space-y-2">
-                <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm font-bold">⚠️ 決勝トーナメントの配置を初期化して良いですか？</p>
-                {advancement.toInit.map(c => (
-                  <p key={c.cls} className="text-sm">{`【${c.cls}】対戦カード${c.cardCount}件、枠（${c.placedCount}組）`}</p>
-                ))}
-                <p className="text-sm">進出条件を変えると枠数が変わるため、上の部の配置と対戦カードを初期化します。保存した後に、配置と対戦カードの生成をやり直してください。</p>
-              </div>
-            ),
-            confirmText: "OK（初期化して保存する）",
-            confirmBg: "bg-orange-500 hover:bg-orange-600",
-            closeText: "キャンセル",
-            onConfirm: async () => { setDialog(null); await drawActionRef.current.saveSettings(true); },
-            onClose: () => setDialog(null)
-          });
+      // 先に決勝側を初期化する（途中で失敗しても、新しい枠数に古い対戦カードが残る状態にならない）
+      const initClasses = advancement.toInit.map(c => c.oldName);
+      for (const step of [
+        () => supabase.from('matches').delete().eq('match_type', 'tournament').in('cls', initClasses),
+        () => supabase.from('entries').update({ tournamentposition: null }).in('cls', initClasses)
+      ]) {
+        const { error: initError } = await step();
+        if (initError) {
+          setDialog({ title: "設定を保存できません", message: "決勝トーナメントの配置を初期化できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+          fetchEntries();
+          fetchMatches();
           return;
         }
-        // 先に決勝側を初期化する（途中で失敗しても、新しい枠数に古い対戦カードが残る状態にならない）
-        const initClasses = advancement.toInit.map(c => c.oldName);
-        for (const step of [
-          () => supabase.from('matches').delete().eq('match_type', 'tournament').in('cls', initClasses),
-          () => supabase.from('entries').update({ tournamentposition: null }).in('cls', initClasses)
-        ]) {
-          const { error: initError } = await step();
-          if (initError) {
-            setDialog({ title: "設定を保存できません", message: "決勝トーナメントの配置を初期化できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
-            fetchEntries();
-            fetchMatches();
-            return;
-          }
-        }
-        setMatches(prev => prev.filter(m => !(m.matchType === 'tournament' && initClasses.includes(m.cls))));
-        setEntries(prev => prev.map(e => initClasses.includes(e.cls) ? { ...e, tournamentPosition: null } : e));
       }
-      const advancementByClass = { ...(config.advancementByClass || {}), ...advancement.carried };
-      if (Object.keys(advancement.carried).length > 0) setConfig(prev => ({ ...prev, advancementByClass: { ...(prev.advancementByClass || {}), ...advancement.carried } }));
+      setMatches(prev => prev.filter(m => !(m.matchType === 'tournament' && initClasses.includes(m.cls))));
+      setEntries(prev => prev.map(e => initClasses.includes(e.cls) ? { ...e, tournamentPosition: null } : e));
+    }
+    const savedConfig = { ...config, advancementByClass: { ...(config.advancementByClass || {}), ...advancement.carried } };
 
-      if (renameMap.length > 0) {
-        // 試合の id には "M-旧クラス名-グループ-...", "T-旧クラス名-枠-枠", "T3-旧クラス名" のように
-        // クラス名がそのまま埋め込まれているため、cls列だけでなく id 自体も新しい名前に
-        // 貼り替えないと、決勝トーナメントの結果参照（表彰状など）が旧クラス名のIDで
-        // 試合を探しに行ってしまい見つからなくなる
-        const renameIdCls = (id, oldName, newName) =>
-          id === `T3-${oldName}` ? `T3-${newName}` : id.replace(`-${oldName}-`, `-${newName}-`);
-        for (const [oldName, newName] of renameMap) {
-          await supabase.from('entries').update({ cls: newName }).eq('cls', oldName);
-          const { data: clsMatches } = await supabase.from('matches').select('id').eq('cls', oldName);
-          for (const m of (clsMatches || [])) {
-            const newId = renameIdCls(m.id, oldName, newName);
-            await supabase.from('matches').update({ id: newId, cls: newName }).eq('id', m.id);
-          }
+    if (renameMap.length > 0) {
+      // 試合の id には "M-旧クラス名-グループ-...", "T-旧クラス名-枠-枠", "T3-旧クラス名" のように
+      // クラス名がそのまま埋め込まれているため、cls列だけでなく id 自体も新しい名前に
+      // 貼り替えないと、決勝トーナメントの結果参照（表彰状など）が旧クラス名のIDで
+      // 試合を探しに行ってしまい見つからなくなる
+      const renameIdCls = (id, oldName, newName) =>
+        id === `T3-${oldName}` ? `T3-${newName}` : id.replace(`-${oldName}-`, `-${newName}-`);
+      for (const [oldName, newName] of renameMap) {
+        await supabase.from('entries').update({ cls: newName }).eq('cls', oldName);
+        const { data: clsMatches } = await supabase.from('matches').select('id').eq('cls', oldName);
+        for (const m of (clsMatches || [])) {
+          const newId = renameIdCls(m.id, oldName, newName);
+          await supabase.from('matches').update({ id: newId, cls: newName }).eq('id', m.id);
         }
-        const renameCls = (val) => renameMap.find(([o]) => o === val)?.[1] ?? val;
-        setEntries(prev => prev.map(e => ({ ...e, cls: renameCls(e.cls) })));
-        setMatches(prev => prev.map(m => {
-          const newCls = renameCls(m.cls);
-          if (newCls === m.cls) return m;
-          return { ...m, cls: newCls, id: renameIdCls(m.id, m.cls, newCls) };
-        }));
       }
+      const renameCls = (val) => renameMap.find(([o]) => o === val)?.[1] ?? val;
+      setEntries(prev => prev.map(e => ({ ...e, cls: renameCls(e.cls) })));
+      setMatches(prev => prev.map(m => {
+        const newCls = renameCls(m.cls);
+        if (newCls === m.cls) return m;
+        return { ...m, cls: newCls, id: renameIdCls(m.id, m.cls, newCls) };
+      }));
+    }
 
-      const payload = {
-        id: 1,
-        title: config.title,
-        date: config.date,
-        timeopen: config.timeOpen,
-        timereception: config.timeReception,
-        timestart: config.timeStart,
-        venue: config.venue,
-        entrystartdate: config.entryStartDate,
-        deadline: config.deadline,
-        notes: config.notes,
-        announcement: config.announcement,
-        contactphone: config.contactPhone,
-        orgname: config.orgName,
-        chiefname: config.chiefName,
-        sealimageurl: config.sealImageUrl,
-        certtemplate: config.certTemplate,
-        certfont: config.certFont,
-        sponsors: config.sponsors,
-        classes: config.classes,
-        courts: config.courts,
-        maincourts: config.mainCourts,
-        fees: config.fees,
-        advancementcondition: serializeAdvancement({ ...config, advancementByClass }),
-        avgmatchduration: config.avgGameDuration,
-        lunchbreakstart: config.lunchBreakStart,
-        lunchbreakend: config.lunchBreakEnd,
-        adminidletimeoutminutes: config.adminIdleTimeoutMinutes,
-        matchrules: config.matchRules
-      };
-
-      const { error } = await supabase.from('settings').upsert(payload);
-      if (!error) {
-        setDialog({ title: "保存完了", message: "大会マスタ設定をクラウドに保存しました。", onClose: () => setDialog(null) });
-      } else {
-        setDialog({ title: "エラー", message: "設定の保存に失敗しました。詳細: " + error.message, onClose: () => setDialog(null) });
+    // 変わった項目の列だけを書き込む
+    const row = configToSettingsRow(savedConfig);
+    const serverRow = configToSettingsRow(server);
+    const changes = Object.fromEntries(Object.entries(row).filter(([column, value]) => stableStringify(value ?? null) !== stableStringify(serverRow[column] ?? null)));
+    if (Object.keys(changes).length > 0) {
+      const { data: updatedRows, error } = await supabase.from('settings').update(changes).eq('id', 1).select('id');
+      if (error || !updatedRows || updatedRows.length === 0) {
+        setDialog({ title: "エラー", message: "設定の保存に失敗しました。詳細: " + (error ? error.message : '設定の行を更新できませんでした'), onClose: () => setDialog(null) });
+        return;
       }
     }
+    // 保存している間に編集が続いた項目は、編集中の値のまま残す
+    settingsBaseRef.current = savedConfig;
+    setConfig(savedConfig);
+    setSettingsDraft(prev => pickSettings(savedConfig, prev, getChangedSettings(prev, draft)));
+    setClassRows(prev => (JSON.stringify(prev.map(r => `${r.base.trim()}${r.type}`)) === JSON.stringify(draft.classes) && JSON.stringify(draft.classes) !== JSON.stringify(savedConfig.classes) ? savedConfig.classes.map(parseClassSuffix) : prev));
+    setSelectedClass(prev => (savedConfig.classes.includes(prev) ? prev : savedConfig.classes[0]));
+    setDrawClass(prev => (savedConfig.classes.includes(prev) ? prev : savedConfig.classes[0]));
+    setDialog({ title: "保存完了", message: "大会マスタ設定をクラウドに保存しました。", onClose: () => setDialog(null) });
   };
 
   // 実際の試合の「試合受付～スコア入力」の時間から、1ゲームの平均所要時間を計算し、マスタ設定の
@@ -2914,10 +3015,16 @@ export default function App() {
       confirmText: "更新する",
       confirmBg: "bg-[#2c5f4e] hover:bg-[#1f4236]",
       onConfirm: async () => {
-        setConfig(prev => ({ ...prev, avgGameDuration: avg }));
         if (isSupabaseConfigured) {
-          await supabase.from('settings').update({ avgmatchduration: avg }).eq('id', 1);
+          const { error } = await supabase.from('settings').update({ avgmatchduration: avg }).eq('id', 1);
+          if (error) {
+            setDialog({ title: "エラー", message: "1ゲームの平均時間を保存できませんでした。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+            return;
+          }
         }
+        if (settingsBaseRef.current) settingsBaseRef.current = { ...settingsBaseRef.current, avgGameDuration: avg };
+        setConfig(prev => ({ ...prev, avgGameDuration: avg }));
+        setSettingsDraft(prev => ({ ...prev, avgGameDuration: avg }));
         setDialog({ title: "更新完了", message: `1ゲームの平均時間を ${avg}分 に更新しました。`, onClose: () => setDialog(null) });
       },
       onClose: () => setDialog(null)
@@ -3340,9 +3447,7 @@ export default function App() {
               }
             }
 
-            setConfig(data.config);
-            setClassRows((data.config.classes || []).map(parseClassSuffix));
-            setSponsorsText((data.config.sponsors || []).join(','));
+            replaceAllSettings({ ...data.config, classes: data.config.classes || [], sponsors: data.config.sponsors || [] });
             setEntries(data.entries);
             setMatches(data.matches);
             setLastCourtReferees(data.lastCourtReferees || {});
@@ -8177,11 +8282,12 @@ export default function App() {
         </div>
         <div className="flex-1 p-6 bg-gray-50/50 min-w-0">
           
-          {adminTab === 'settings' && (
+          {/* この中のconfig・setConfigは、保存済みの設定ではなく、編集中の値（settingsDraft） */}
+          {adminTab === 'settings' && ((config, setConfig) => (
             <div className="space-y-6">
               <h3 className="text-xl font-bold border-b pb-2 flex items-center justify-between gap-2">
                  <span className="flex items-center gap-2"><IconSettings /> 大会マスタ設定</span>
-                 <button onClick={handleSaveSettings} className="px-5 py-2 bg-[#2c5f4e] hover:bg-[#1f4236] text-white font-bold rounded shadow flex items-center gap-2 text-sm">
+                 <button onClick={() => handleSaveSettings()} className="px-5 py-2 bg-[#2c5f4e] hover:bg-[#1f4236] text-white font-bold rounded shadow flex items-center gap-2 text-sm">
                     <IconCheckCircle /> 設定を保存
                  </button>
               </h3>
@@ -8453,7 +8559,7 @@ export default function App() {
                       <div className="font-bold text-sm text-[#2c5f4e] mb-2">{cls}</div>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         {['league', 'tournament'].map(matchType => {
-                          const rule = getMatchRule(cls, matchType);
+                          const rule = getMatchRule(cls, matchType, config);
                           const gamesToWin = rule.gamesToWin;
                           const maxGames = gamesToWin * 2 - 1;
                           const forceAllGames = !!rule.forceAllGames;
@@ -8622,7 +8728,7 @@ export default function App() {
                 </div>
               </div>
             </div>
-          )}
+          ))(settingsDraft, setSettingsDraft)}
 
           {adminTab === 'entries' && (
             <div>

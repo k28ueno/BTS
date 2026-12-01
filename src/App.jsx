@@ -678,9 +678,10 @@ function buildTournamentTasks(list) {
 // 決勝トーナメントの試合結果を確定・修正・取り消すときの、組の枠と、後の対戦カードの変更内容を求める。
 // 試合ID（T-クラス名-枠A-枠B）の枠を基準にするため、同じ結果を何度保存しても、勝者が余分に進まない。
 // previousResult＝変更前の確定結果（未確定ならnull）／nextResult＝変更後の結果（取り消すならnull）
+// positionOf＝組の現在の枠を返す関数（以前の保存で、勝ち上がりだけが失敗していないかを調べるために使う）
 // 返り値：blockedBy＝後の試合が進行しているため変更できない場合の、その試合／positions＝組の枠の変更／
 // removeMatchIds＝削除する対戦カード／teamChanges＝出場組を入れ替える対戦カード
-function planTournamentResultChange({ match, matches, slotCount, previousResult, nextResult }) {
+function planTournamentResultChange({ match, matches, slotCount, previousResult, nextResult, positionOf }) {
   const plan = { blockedBy: null, positions: [], removeMatchIds: [], teamChanges: [] };
   // 3位決定戦は勝ち上がり先が無いため、枠も対戦カードも変わらない
   if (!match || match.matchType !== 'tournament' || match.id === `T3-${match.cls}`) return plan;
@@ -696,10 +697,44 @@ function planTournamentResultChange({ match, matches, slotCount, previousResult,
   const same = (a, b) => a != null && b != null && String(a) === String(b);
   const previousWinner = previousResult ? previousResult.winnerId : null;
   const newWinner = nextResult ? nextResult.winnerId : null;
-  // 勝者が変わらない修正（点数だけの修正など）は、何も変えない
-  if ((previousWinner == null && newWinner == null) || same(previousWinner, newWinner)) return plan;
+  if (previousWinner == null && newWinner == null) return plan;
   // 勝者の進む枠（決勝は次の枠が無いため、自分の枠のまま）
   const winnerSlot = (winnerId) => (level + 1 < totalLevels ? nextSlotOf(slotA) : (same(winnerId, match.team1Id) ? slotA : slotB));
+  if (same(previousWinner, newWinner)) {
+    // 勝者が変わらない修正（点数だけの修正など）は、何も変えない。ただし、以前の保存が途中で失敗して、
+    // 組の枠や後の対戦カードが結果と食い違っている場合は、結果に合わせて直す
+    if (positionOf) {
+      const loserId = same(newWinner, match.team1Id) ? match.team2Id : match.team1Id;
+      const has = (m, id) => same(m.team1Id, id) || same(m.team2Id, id);
+      const isStarted = (m) => m.status !== 'waiting' || m.courtNumber != null;
+      const levelOfMatch = (m) => { const part = String(m.id).match(/-(\d+)-(\d+)$/); return part ? levelOf(Number(part[1])) : -1; };
+      const classCards = matches.filter(m => m.cls === match.cls && m.matchType === 'tournament' && m.id !== match.id);
+      const laterCards = classCards.filter(m => m.id !== `T3-${match.cls}` && levelOfMatch(m) > level);
+      // 出場組が逆になっている、後の対戦カード（次の回戦に敗者がいる／準決勝なら、3位決定戦に勝者がいる）
+      const wrongNext = laterCards.find(m => levelOfMatch(m) === level + 1 && has(m, loserId) && !has(m, newWinner));
+      const wrongThird = level === totalLevels - 2
+        ? classCards.find(m => m.id === `T3-${match.cls}` && has(m, newWinner) && !has(m, loserId))
+        : undefined;
+      const wrongStarted = [wrongNext, wrongThird].find(m => m && isStarted(m));
+      if (wrongStarted) return { ...plan, blockedBy: wrongStarted };
+      const change = (m, fromId, toId) => ({
+        matchId: m.id,
+        team1Id: same(m.team1Id, fromId) ? toId : m.team1Id,
+        team2Id: same(m.team2Id, fromId) ? toId : m.team2Id
+      });
+      if (wrongNext) plan.teamChanges.push(change(wrongNext, loserId, newWinner));
+      if (wrongThird) plan.teamChanges.push(change(wrongThird, newWinner, loserId));
+      // 勝者がこの試合の枠に残っている、または枠が無いのに後の試合に出ていない（決勝の勝者は、自分の枠にいるのが正しい）
+      const winnerPosition = positionOf(newWinner);
+      const isWinnerBehind = level + 1 >= totalLevels
+        ? winnerPosition !== winnerSlot(newWinner)
+        : winnerPosition === slotA || winnerPosition === slotB ||
+          (winnerPosition == null && !laterCards.some(m => has(m, newWinner) && m.status === 'completed'));
+      if (isWinnerBehind) plan.positions.push({ id: newWinner, position: winnerSlot(newWinner) });
+      if (positionOf(loserId) != null) plan.positions.push({ id: loserId, position: null });
+    }
+    return plan;
+  }
 
   if (previousWinner == null) {
     const loserId = same(newWinner, match.team1Id) ? match.team2Id : match.team1Id;
@@ -5353,7 +5388,11 @@ export default function App() {
     matches,
     slotCount: getTournamentSlotCount(targetMatch.cls),
     previousResult: targetMatch.status === 'completed' ? getMatchResult(targetMatch) : null,
-    nextResult
+    nextResult,
+    positionOf: (id) => {
+      const ent = entries.find(e => String(e.id) === String(id));
+      return ent ? ent.tournamentPosition : null;
+    }
   });
 
   // 後の試合が進行しているため、勝敗を変えられないことを知らせる
@@ -5368,7 +5407,7 @@ export default function App() {
     });
   };
 
-  // 決勝トーナメントの枠と、後の対戦カードの変更を反映する
+  // 決勝トーナメントの枠と、後の対戦カードの変更を反映する。保存に1つでも失敗したらfalseを返す
   const applyTournamentChange = async (plan) => {
     const changedMatchIds = [...plan.removeMatchIds, ...plan.teamChanges.map(c => c.matchId)];
     if (plan.positions.length > 0) {
@@ -5389,10 +5428,34 @@ export default function App() {
       });
     }
     if (isSupabaseConfigured) {
-      await Promise.all(plan.positions.map(p => supabase.from('entries').update({ tournamentposition: p.position }).eq('id', p.id)));
-      if (plan.removeMatchIds.length > 0) await supabase.from('matches').delete().in('id', plan.removeMatchIds);
-      await Promise.all(plan.teamChanges.map(c => supabase.from('matches').update({ team1_id: c.team1Id, team2_id: c.team2Id }).eq('id', c.matchId)));
+      const results = await Promise.all(plan.positions.map(p => supabase.from('entries').update({ tournamentposition: p.position }).eq('id', p.id)));
+      if (plan.removeMatchIds.length > 0) results.push(await supabase.from('matches').delete().in('id', plan.removeMatchIds));
+      results.push(...await Promise.all(plan.teamChanges.map(c => supabase.from('matches').update({ team1_id: c.team1Id, team2_id: c.team2Id }).eq('id', c.matchId))));
+      if (results.some(r => r.error)) {
+        // 画面を、実際に保存されている内容に戻す
+        fetchEntries();
+        fetchMatches();
+        return false;
+      }
     }
+    return true;
+  };
+
+  // 試合結果の保存に失敗したときの案内（入力画面は開いたままにして、そのまま保存し直せるようにする）
+  const showResultSaveFailed = () => {
+    setDialog({ title: "保存できませんでした", message: "試合結果を保存できませんでした。通信状況を確認して、もう一度保存してください。", onClose: () => setDialog(null) });
+    fetchEntries();
+    fetchMatches();
+  };
+  // 試合結果は保存できたが、勝ち上がりの保存に失敗したときの案内
+  const showAdvanceFailed = () => {
+    setScoreModal(null);
+    setDialog({ title: "勝ち上がりを保存できませんでした", message: "試合結果は保存しましたが、次の回戦への勝ち上がりを保存できませんでした。通信状況を確認して、「スコア修正」から同じ結果のまま、もう一度保存してください。", onClose: () => setDialog(null) });
+  };
+  // 決勝トーナメントの勝敗の変更・取り消しで、枠や後の対戦カードの保存に失敗したときの案内
+  const showTournamentChangeFailed = () => {
+    setScoreModal(null);
+    setDialog({ title: "変更できませんでした", message: "決勝トーナメントの枠や後の対戦カードを保存できなかったため、中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
   };
 
   // 後の対戦カードを変更したときに、結果のダイアログに添える案内
@@ -5530,6 +5593,11 @@ export default function App() {
       return;
     }
 
+    if (!(await applyTournamentChange(tournamentChange))) {
+      showTournamentChangeFailed();
+      return;
+    }
+
     // スコア解除時はコートに配置された状態で「スコア入力（in_progress）」に戻す
     const newStatus = targetMatch.courtNumber ? 'in_progress' : 'waiting';
     // コートから外れている試合は待機に戻るため、試合の開始時刻と審判の記録も残さない
@@ -5579,8 +5647,6 @@ export default function App() {
         return next;
       });
     }
-
-    await applyTournamentChange(tournamentChange);
 
     setScoreModal(null);
 
@@ -5687,6 +5753,11 @@ export default function App() {
     const isFirstCompletion = targetMatch.status !== 'completed';
     const completedAt = isFirstCompletion ? new Date().toISOString() : undefined;
 
+    if (!isFirstCompletion && !(await applyTournamentChange(tournamentChange))) {
+      showTournamentChangeFailed();
+      return;
+    }
+
     setMatches(prev => prev.map(m => m.id === matchId ? {
       ...m,
       team1Score: null,
@@ -5712,6 +5783,10 @@ export default function App() {
         showLeagueChangeFailed("予選の結果の修正を保存できませんでした。通信状況を確認して、もう一度お試しください。");
         return;
       }
+      if (error) {
+        showResultSaveFailed();
+        return;
+      }
     }
 
     const resultMatch = { ...targetMatch, matchRule, gameScores: cleanedGameScores };
@@ -5734,7 +5809,10 @@ export default function App() {
 
     // 決勝トーナメントの試合なら、勝ち組を次ラウンドの枠へ勝ち上がらせる（敗者の枠は空ける。
     // 残したままだと、次ラウンドの対戦カード生成時に敗者同士が組まれてしまうため。表示は対戦カードの記録から復元する）
-    await applyTournamentChange(tournamentChange);
+    if (isFirstCompletion && !(await applyTournamentChange(tournamentChange))) {
+      showAdvanceFailed();
+      return;
+    }
 
     setScoreModal(null);
 
@@ -5784,6 +5862,12 @@ export default function App() {
       return;
     }
 
+    const isFirstCompletion = targetMatch.status !== 'completed';
+    if (!isFirstCompletion && !(await applyTournamentChange(tournamentChange))) {
+      showTournamentChangeFailed();
+      return;
+    }
+
     setMatches(prev => prev.map(m => m.id === matchId ? {
       ...m,
       team1Score: null,
@@ -5805,6 +5889,10 @@ export default function App() {
         showLeagueChangeFailed("予選の結果の修正を保存できませんでした。通信状況を確認して、もう一度お試しください。");
         return;
       }
+      if (error) {
+        showResultSaveFailed();
+        return;
+      }
     }
 
     if (targetMatch.courtNumber !== null) {
@@ -5820,7 +5908,10 @@ export default function App() {
     }
 
     // 決勝トーナメントの試合なら、不戦勝側を次ラウンドの枠へ勝ち上がらせる（棄権側の枠は空ける）
-    await applyTournamentChange(tournamentChange);
+    if (isFirstCompletion && !(await applyTournamentChange(tournamentChange))) {
+      showAdvanceFailed();
+      return;
+    }
 
     setScoreModal(null);
 

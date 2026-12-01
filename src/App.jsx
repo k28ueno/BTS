@@ -29,9 +29,26 @@ const isTestDb = isSupabaseConfigured && readIsTestDb();
 let dbWriteErrorHandler = null;
 // 書き込みが成功したことの通知先。他の端末へ「更新した」と知らせて、すぐ取り直してもらうために使う
 let dbWriteSuccessHandler = null;
-// 試合への書き込みのうち、まだ終わっていないもの。DBの状態を確かめる前に、自分の書き込みが終わるのを待つために使う
-const pendingMatchWrites = new Set();
-const waitForMatchWrites = () => Promise.allSettled([...pendingMatchWrites]);
+// 試合・エントリーへの書き込みの状況。pending＝まだ終わっていない書き込み／version＝書き込みを始めた回数。
+// DBの状態を確かめる前に自分の書き込みが終わるのを待つためと、書き込みと入れ違いになった古い取得結果を見分けるために使う
+const dbWrites = { matches: { pending: new Set(), version: 0 }, entries: { pending: new Set(), version: 0 } };
+const beginDbWrite = (table) => {
+  const state = dbWrites[table];
+  if (!state) return () => {};
+  let markDone;
+  const pending = new Promise(resolve => { markDone = resolve; });
+  state.pending.add(pending);
+  state.version += 1;
+  return () => { state.pending.delete(pending); markDone(); };
+};
+const waitForMatchWrites = () => Promise.allSettled([...dbWrites.matches.pending]);
+// 取得を始めるときに呼び、結果が届いたときに、返り値の関数を呼ぶ。取得の前後に書き込みがあった（結果が古いおそれがある）ならtrue
+const startReadGuard = (table) => {
+  const state = dbWrites[table];
+  const version = state.version;
+  const wasPending = state.pending.size > 0;
+  return () => wasPending || state.pending.size > 0 || state.version !== version;
+};
 const DB_WRITE_METHODS = ['insert', 'update', 'upsert', 'delete'];
 const observeDbWrite = (builder, table, method) => {
   const originalThen = builder.then.bind(builder);
@@ -43,12 +60,7 @@ const observeDbWrite = (builder, table, method) => {
     dbWriteErrorHandler({ table, method, code: error && error.code, message: (error && error.message) || '' });
   };
   builder.then = (onFulfilled, onRejected) => {
-    let markDone = () => {};
-    if (table === 'matches') {
-      const pending = new Promise(resolve => { markDone = resolve; });
-      pendingMatchWrites.add(pending);
-      pending.then(() => pendingMatchWrites.delete(pending));
-    }
+    const markDone = beginDbWrite(table);
     return originalThen(
       (result) => {
         markDone();
@@ -958,6 +970,10 @@ export default function App() {
   const adminLoggedInRef = useRef(false); // fetchEntriesが全項目／公開項目のどちらを取得するか判定するための参照（定期取得のクロージャから最新値を読むためref）
   const wasAdminLoggedInRef = useRef(false);
   const entriesFullRef = useRef(false); // 画面のエントリーに、連絡先・パスワードなどの全項目が含まれているか（ログイン直後の取得に失敗すると含まれない）
+  const matchesFetchSeqRef = useRef(0); // 試合取得の追い越し防止
+  const refetchTimersRef = useRef({}); // 古いおそれがある取得結果を捨てたときの、取り直しの予約
+  const emptyReadCountRef = useRef({ entries: 0, matches: 0 }); // 続けて0件が返ってきた回数（全件削除と、一時的な不調を見分けるため）
+  const entriesRef = useRef([]);
   const entriesFetchSeqRef = useRef(0); // エントリー取得の追い越し防止（古い取得結果で新しい結果を上書きしない）
   const presenceChannelRef = useRef(null); // アクセス中の端末数を数えるRealtime Presenceのチャンネル
   // 「当日の進行状況・対戦表」の閲覧パスワード
@@ -2062,6 +2078,7 @@ export default function App() {
   }, [isAdminLoggedIn]);
 
   useEffect(() => { matchesRef.current = matches; }, [matches]);
+  useEffect(() => { entriesRef.current = entries; }, [entries]);
 
   // 確定した審判（lockedReferees）の変更を、matches.locked_refereeへ保存する。
   // 保存するのは管理者の端末だけで、他の端末は取得して表示する。差分だけを書き込み、
@@ -2084,7 +2101,13 @@ export default function App() {
       const table = isTestDb ? 'matches_test' : 'matches';
       for (const { id, obj, json } of writes) {
         if (!obj && !matchesRef.current.some(m => m.id === id)) continue; // 既に削除された試合は何もしない
-        const { error } = await supabaseClient.from(table).update({ locked_referee: obj }).eq('id', id);
+        const markDone = beginDbWrite('matches');
+        let error;
+        try {
+          ({ error } = await supabaseClient.from(table).update({ locked_referee: obj }).eq('id', id));
+        } finally {
+          markDone();
+        }
         if (!error) continue;
         if (json) delete synced[id]; else synced[id] = synced[id] || 'x';
         if (isMissingColumnError(error, 'locked_referee')) {
@@ -2336,9 +2359,34 @@ export default function App() {
     }
   };
 
+  // 取得結果を捨てたときに、少し後で取り直す（続けて起きても、予約は1つだけ）
+  const scheduleRefetch = (table, delay, fetchFn) => {
+    if (refetchTimersRef.current[table]) return;
+    refetchTimersRef.current[table] = setTimeout(() => {
+      refetchTimersRef.current[table] = null;
+      fetchFn();
+    }, delay);
+  };
+  // 0件の応答を受け入れてよいか。通信の一時的な不調で0件が返ってきた場合に、画面のデータを全て消してしまわないよう、
+  // 続けて3回（約3秒）0件だったときだけ、他の端末で全件が削除されたとみなす
+  const acceptEmptyRead = (table, rowCount, currentCount, fetchFn) => {
+    if (rowCount > 0 || currentCount === 0) {
+      emptyReadCountRef.current[table] = 0;
+      return true;
+    }
+    emptyReadCountRef.current[table] += 1;
+    if (emptyReadCountRef.current[table] >= 3) {
+      emptyReadCountRef.current[table] = 0;
+      return true;
+    }
+    scheduleRefetch(table, 1500, fetchFn);
+    return false;
+  };
+
   const fetchEntries = async () => {
     if (isSupabaseConfigured) {
       try {
+        const isOutdated = startReadGuard('entries');
         // created_atだけだと、テストデータを一括生成した際などに同一（または僅差）の
         // タイムスタンプが発生し、同着の行の並び順が取得のたびに変わってしまうことが
         // あった（対戦カード生成時と後から画面表示する時で組の並びが食い違う原因になる）。
@@ -2348,19 +2396,14 @@ export default function App() {
         const { data, error } = await supabase.from('entries').select(requestedAll ? '*' : ENTRY_PUBLIC_COLUMNS).order('created_at', { ascending: true }).order('id', { ascending: true });
         if (!error && data) {
           if (seq !== entriesFetchSeqRef.current) return;
+          noteReadResult(true);
+          // 取得の間に書き込みをした場合、書き込む前の古い内容のことがあるため、捨てて取り直す
+          if (isOutdated()) { scheduleRefetch('entries', 400, fetchEntries); return; }
+          if (!acceptEmptyRead('entries', data.length, entriesRef.current.length, fetchEntries)) return;
           const formatted = data.map(mapEntryRow);
           if (requestedAll && formatted.length > 0) entriesFullRef.current = true;
           else if (!requestedAll) entriesFullRef.current = false;
-          setEntries(prev => {
-            // 通信の一時的な不調等で0件が返ってきた場合に、既存のエントリーデータを全消去してしまわないよう保護する
-            // （意図した全削除は各削除処理側で直接setEntries([])しているため、この定期再取得では反映不要）
-            if (formatted.length === 0 && prev.length > 0) {
-              console.warn('fetchEntries: 0件の応答のため、既存のエントリーデータを保持しました');
-              return prev;
-            }
-            return formatted;
-          });
-          noteReadResult(true);
+          setEntries(formatted);
         } else {
           noteReadResult(false);
         }
@@ -2374,8 +2417,16 @@ export default function App() {
   const fetchMatches = async () => {
     if (isSupabaseConfigured) {
       try {
+        const seq = ++matchesFetchSeqRef.current;
+        const isOutdated = startReadGuard('matches');
+        const wasMoving = movingMatchIdsRef.current.size > 0;
         const { data, error } = await supabase.from('matches').select('*').order('match_order', { ascending: true });
         if (!error && data) {
+          if (seq !== matchesFetchSeqRef.current) return;
+          noteReadResult(true);
+          // 取得の間に書き込み（コートへの配置の確認中を含む）をした場合、書き込む前の古い内容のことがあるため、捨てて取り直す
+          if (isOutdated() || wasMoving || movingMatchIdsRef.current.size > 0) { scheduleRefetch('matches', 400, fetchMatches); return; }
+          if (!acceptEmptyRead('matches', data.length, matchesRef.current.length, fetchMatches)) return;
           const formatted = data.map(m => ({
             id: m.id,
             cls: m.cls,
@@ -2396,15 +2447,13 @@ export default function App() {
             completedAt: m.completed_at,
             manualReferee: m.manual_referee || null
           }));
-          setMatches(prev => {
-            // 通信の一時的な不調等で0件が返ってきた場合に、既存の試合データを全消去してしまわないよう保護する
-            // （意図した全削除は各削除処理側で直接setMatches([])しているため、この定期再取得では反映不要）
-            if (formatted.length === 0 && prev.length > 0) {
-              console.warn('fetchMatches: 0件の応答のため、既存の試合データを保持しました');
-              return prev;
-            }
-            return formatted;
-          });
+          setMatches(formatted);
+          if (formatted.length === 0) {
+            // 他の端末で全ての試合が削除された。審判の記録も残さない
+            lockedSyncRef.current = {};
+            setLockedReferees(prev => (Object.keys(prev).length === 0 ? prev : {}));
+            setLastCourtReferees(prev => (Object.keys(prev).length === 0 ? prev : {}));
+          }
           // 確定した審判はDBに保存されたものを正とする（端末ごとに別々に計算して表示がずれるのを防ぐ）。
           // 保存用の列がまだ無い場合（locked_refereeが返ってこない場合）は、従来どおり端末内の計算にとどめる
           if (data.length > 0 && 'locked_referee' in data[0]) {
@@ -2426,7 +2475,6 @@ export default function App() {
               return changed ? next : prev;
             });
           }
-          noteReadResult(true);
         } else {
           noteReadResult(false);
         }

@@ -4975,6 +4975,14 @@ export default function App() {
     setEntryForm({ club: '', p1Name: '', p1LastName: '', p1FirstName: '', p1LastFurigana: '', p1FirstFurigana: '', p1Club: '', p2Name: '', p2LastName: '', p2FirstName: '', p2LastFurigana: '', p2FirstFurigana: '', p2Club: '', feeCategory: '一般', cls: config.classes[0] || '', contact: '', email: '', clubRank: '' });
   };
 
+  // 修正中だった他の人の登録内容（連絡先・氏名など）を、入力フォームから消して、修正を終える
+  const discardEditForm = () => {
+    setEditMode(false);
+    setCurrentEditId(null);
+    setEditLogin({ id: '', password: '' });
+    setEntryForm({ club: '', p1Name: '', p1LastName: '', p1FirstName: '', p1LastFurigana: '', p1FirstFurigana: '', p1Club: '', p2Name: '', p2LastName: '', p2FirstName: '', p2LastFurigana: '', p2FirstFurigana: '', p2Club: '', feeCategory: '一般', cls: config.classes[0] || '', contact: '', email: '', clubRank: '' });
+  };
+
   const handleEditLogin = async (e) => {
     e.preventDefault();
     if (isEntryDeadlinePassed(config)) {
@@ -5071,8 +5079,7 @@ export default function App() {
 
     setEntries(entries.map(ent => ent.id === currentEditId ? { ...entryForm, p1Name, p2Name, p1Club: entryForm.club, p2Club: entryForm.club, p1Fee: feeCat, p2Fee: feeCat, feeCategory: feeCat, clubRank: clubRankValue, id: currentEditId, password: ent.password, checkedIn: ent.checkedIn, group: isClassChanged ? '未割り当て' : ent.group, tournamentPosition: isClassChanged ? null : ent.tournamentPosition, tieRank: isClassChanged ? null : ent.tieRank } : ent));
     setDialog({ title: "更新完了", message: "登録内容を更新しました。", onClose: () => { setDialog(null); setCurrentTab(isAdminLoggedIn ? 'admin' : 'home'); } });
-    setEditMode(false);
-    setCurrentEditId(null);
+    discardEditForm();
   };
 
   // エントリー一覧をExcel（.xlsx）としてダウンロードする
@@ -5382,8 +5389,7 @@ export default function App() {
           setDialog({ title: "エラー", message: "取り消しに失敗しました。通信状況を確認して再度お試しください。", onClose: () => setDialog(null) });
           return;
         }
-        setEditMode(false);
-        setCurrentEditId(null);
+        discardEditForm();
         setDialog({
           title: "取消完了",
           message: "エントリーを取り消しました。",
@@ -7335,7 +7341,8 @@ export default function App() {
               setDialog({ title: "受付期間外です", message: periodCheck.message, onClose: () => setDialog(null) });
               return;
             }
-            setEditMode(false);
+            // 修正の途中でトップへ戻った場合なども、前の人の登録内容を残さない
+            if (editMode || currentEditId !== null) discardEditForm();
             furiganaDirtyRef.current = { p1LastName: false, p1FirstName: false, p2LastName: false, p2FirstName: false };
             setCurrentTab('entry');
           }} className="bg-orange-500 hover:bg-orange-600 text-white font-bold py-4 px-8 rounded-full shadow-lg flex items-center justify-center gap-2 text-base whitespace-nowrap md:shrink-0"><IconUser /> 大会にエントリー</button>
@@ -7797,7 +7804,7 @@ export default function App() {
     <div className="max-w-2xl mx-auto bg-white p-6 md:p-8 rounded-xl shadow-md animate-fade-in border-t-4 border-[#2c5f4e]">
       <div className="flex justify-between items-center mb-6 border-b pb-4">
          <h2 className="text-2xl font-bold flex items-center gap-2">{editMode ? '登録内容の修正・取消' : '大会エントリー'}</h2>
-         <button onClick={() => {setCurrentTab('home'); setEditMode(false);}} className="text-sm text-gray-500 hover:text-gray-800">キャンセル</button>
+         <button onClick={() => { setCurrentTab('home'); if (editMode || currentEditId !== null) discardEditForm(); }} className="text-sm text-gray-500 hover:text-gray-800">キャンセル</button>
       </div>
       <form onSubmit={editMode ? handleEditSubmit : handleEntrySubmit} className="space-y-6">
         <div className="bg-gray-50 p-4 rounded-lg border space-y-4">

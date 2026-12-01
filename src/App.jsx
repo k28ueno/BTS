@@ -809,6 +809,37 @@ function planClassRename(oldClasses, newClasses) {
     .filter(([oldName, newName]) => newName && newName !== oldName && !newClasses.includes(oldName) && !oldClasses.includes(newName));
 }
 
+// 数値の入力欄。そのまま使える値（isValid）は入力した時点で反映し、使えない値の補正は、欄を離れたとき（またはEnter）に行う。
+// 1文字ごとに補正すると、「25」と打つ途中の「2」が最小値に補正され、続きの「5」が付いて「215」になってしまう
+function NumberDraftInput({ value, onCommit, isValid, min = 1, ...props }) {
+  const [draft, setDraft] = useState(null); // 入力中の文字（入力中でなければnull）
+  const commit = () => {
+    if (draft === null) return;
+    const n = parseInt(draft, 10);
+    setDraft(null);
+    // 空欄など数値でない場合は、元の値に戻す
+    if (Number.isFinite(n)) onCommit(Math.max(min, n));
+  };
+  return (
+    <input
+      type="number"
+      min={min}
+      step="1"
+      {...props}
+      value={draft === null ? value : draft}
+      onChange={e => {
+        setDraft(e.target.value);
+        const n = parseInt(e.target.value, 10);
+        // 欄を離れずに「設定を保存」を押しても（タブレットなど）、入力した値が保存されるようにする
+        if (Number.isFinite(n) && n >= min && isValid(n)) onCommit(n);
+      }}
+      onBlur={commit}
+      onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+      onFocus={e => e.target.select()}
+    />
+  );
+}
+
 export default function App() {
   const [currentTab, setCurrentTab] = useState('home'); 
   const [dashTab, setDashTab] = useState('matches');
@@ -8125,20 +8156,18 @@ export default function App() {
                                   return (
                                     <div key={i} className="flex flex-wrap items-center gap-1.5 text-xs">
                                       <span className="w-12 shrink-0 text-gray-500">第{i + 1}G</span>
-                                      <input
-                                        type="number" min="1" step="1"
+                                      <NumberDraftInput
                                         className="w-14 border rounded p-1"
                                         value={g.points}
-                                        onChange={e => updateMatchRuleGame(cls, matchType, i, { points: Math.max(1, parseInt(e.target.value, 10) || 1) })}
-                                        onFocus={e => e.target.select()}
+                                        isValid={() => true}
+                                        onCommit={n => updateMatchRuleGame(cls, matchType, i, { points: n })}
                                       />
                                       <span className="text-gray-400">点／MAX</span>
-                                      <input
-                                        type="number" min="1" step="1"
+                                      <NumberDraftInput
                                         className="w-14 border rounded p-1"
                                         value={g.maxPoints}
-                                        onChange={e => updateMatchRuleGame(cls, matchType, i, { maxPoints: Math.max(1, parseInt(e.target.value, 10) || 1) })}
-                                        onFocus={e => e.target.select()}
+                                        isValid={n => n >= g.points}
+                                        onCommit={n => updateMatchRuleGame(cls, matchType, i, { maxPoints: n })}
                                       />
                                       <label className="flex items-center gap-1 ml-1 whitespace-nowrap">
                                         <input

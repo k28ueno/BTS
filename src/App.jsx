@@ -168,6 +168,10 @@ const parseAdvancement = (raw) => {
   return { advancementCondition: normalizeAdvancement(text), advancementByClass: {} };
 };
 
+// その部の進出条件（部ごとの指定があればそれ、無ければ標準の条件）
+const advancementOf = (config, cls) => normalizeAdvancement((config.advancementByClass || {})[cls] || config.advancementCondition);
+const advancementLabel = (value) => (ADVANCEMENT_OPTIONS.find(o => o.value === value) || { label: value }).label;
+
 // 標準的なシード配置で、各グループ3位まで進出する場合の配置を、予選の成績順に決める。
 // teams: [{ key(グループ), rank(0=1位,1=2位,2=3位), seed(成績順に基づく理想のシード番号) }]
 // 1位は理想のシード番号のまま固定し、2位・3位の層は、層ごとにシード番号の割り当てを入れ替えて探索する。
@@ -2580,11 +2584,62 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
-  const handleSaveSettings = async () => {
+  // 保存しようとしている進出条件を、保存済みの条件と比べる（クラス名を変えた部は、旧名の条件と比べる）。
+  // 枠数は進出条件から決まるため、対戦カードや枠があるのに条件を変えると、トーナメント表が崩れる。
+  // 返り値：carried＝改名した部に引き継ぐ条件／locked＝決勝が始まっていて変えられない部／
+  // toInit＝始まっていないが、枠や対戦カードの初期化が必要な部。確認できなければnull
+  const checkAdvancementChange = async (prevSettings, renameMap) => {
+    const saved = parseAdvancement(prevSettings.advancementcondition);
+    const carried = {};
+    const changed = [];
+    (prevSettings.classes || []).forEach(oldName => {
+      const renamed = renameMap.find(([name]) => name === oldName);
+      const cls = renamed ? renamed[1] : oldName;
+      if (!config.classes.includes(cls)) return;
+      const savedCondition = advancementOf(saved, oldName);
+      if (advancementOf(config, cls) === savedCondition) return;
+      if (renamed && !(config.advancementByClass || {})[cls]) carried[cls] = savedCondition;
+      else changed.push({ oldName, cls, savedCondition });
+    });
+    const result = { carried, locked: [], toInit: [] };
+    if (changed.length === 0) return result;
+    // 他の端末で決勝が始まっている場合もあるため、最新の状態を読み込んで調べる
+    const [cards, placed] = await Promise.all([
+      supabase.from('matches').select('id,cls,status,court_number').eq('match_type', 'tournament'),
+      supabase.from('entries').select('id,cls,tournamentposition')
+    ]);
+    if (cards.error || placed.error || !cards.data || !placed.data) return null;
+    changed.forEach(c => {
+      const classCards = cards.data.filter(m => m.cls === c.oldName);
+      const placedCount = placed.data.filter(e => e.cls === c.oldName && e.tournamentposition != null).length;
+      if (classCards.some(m => m.status !== 'waiting' || m.court_number != null)) result.locked.push(c);
+      else if (classCards.length > 0 || placedCount > 0) result.toInit.push({ ...c, cardCount: classCards.length, placedCount });
+    });
+    return result;
+  };
+
+  // 決勝の枠・対戦カードを作る前に、この端末の進出条件が、保存されている条件と同じかを確認する。
+  // 違うまま作ると、他の端末や保存し直した後のトーナメント表と、枠数が食い違う
+  const ensureAdvancementSaved = async (cls) => {
+    if (!isSupabaseConfigured) return true;
+    const { data, error } = await supabase.from('settings').select('advancementcondition').eq('id', 1).maybeSingle();
+    const savedCondition = data && !error ? advancementOf(parseAdvancement(data.advancementcondition), cls) : null;
+    if (savedCondition === advancementOf(config, cls)) return true;
+    setDialog({
+      title: "決勝トーナメントを作成できません",
+      message: savedCondition === null
+        ? "保存されている進出条件を確認できませんでした。通信状況を確認して、もう一度お試しください。"
+        : `【${cls}】の進出条件が、この画面では「${advancementLabel(advancementOf(config, cls))}」ですが、「${advancementLabel(savedCondition)}」で保存されています。この画面の条件で行う場合は、マスタ設定で「設定を保存」してください。保存されている条件で行う場合は、画面を再読み込みしてください。`,
+      onClose: () => setDialog(null)
+    });
+    return false;
+  };
+
+  const handleSaveSettings = async (initConfirmed = false) => {
     if (isSupabaseConfigured) {
       // 出場クラス名を変更した場合、既存のエントリー・試合に保存済みの cls が
       // 旧クラス名のまま残ってしまうため、同じ並び順の項目を「改名」とみなして追従させる
-      const { data: prevSettings, error: prevError } = await supabase.from('settings').select('classes').eq('id', 1).maybeSingle();
+      const { data: prevSettings, error: prevError } = await supabase.from('settings').select('classes,advancementcondition').eq('id', 1).maybeSingle();
       // 保存済みのクラスを確認できないまま保存すると、エントリーのクラス名が追従できなくなるため、中止する
       if (prevError || !prevSettings) {
         setDialog({ title: "設定を保存できません", message: "現在の設定を確認できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
@@ -2604,6 +2659,67 @@ export default function App() {
         });
         return;
       }
+
+      // 決勝トーナメントが始まっている部の進出条件は、変えられない
+      const advancement = await checkAdvancementChange(prevSettings, renameMap);
+      if (!advancement) {
+        setDialog({ title: "設定を保存できません", message: "決勝トーナメントの状況を確認できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+        return;
+      }
+      if (advancement.locked.length > 0) {
+        setConfig(prev => ({
+          ...prev,
+          advancementByClass: { ...(prev.advancementByClass || {}), ...Object.fromEntries(advancement.locked.map(c => [c.cls, c.savedCondition])) }
+        }));
+        setDialog({
+          title: "設定を保存できません",
+          message: `【${advancement.locked.map(c => c.cls).join('】【')}】は決勝トーナメントの試合が始まっている（コートに配置、または結果が入力されている）ため、進出条件を変更できません。進出条件を、保存されている条件（${advancement.locked.map(c => `${c.cls}：${advancementLabel(c.savedCondition)}`).join('、')}）に戻しました。他の変更を保存する場合は、もう一度「設定を保存」を押してください。`,
+          onClose: () => setDialog(null)
+        });
+        fetchEntries();
+        fetchMatches();
+        return;
+      }
+      if (advancement.toInit.length > 0) {
+        if (initConfirmed !== true) {
+          setDialog({
+            title: "進出条件を変更します",
+            message: (
+              <div className="text-left space-y-2">
+                <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm font-bold">⚠️ 決勝トーナメントの配置を初期化して良いですか？</p>
+                {advancement.toInit.map(c => (
+                  <p key={c.cls} className="text-sm">{`【${c.cls}】対戦カード${c.cardCount}件、枠（${c.placedCount}組）`}</p>
+                ))}
+                <p className="text-sm">進出条件を変えると枠数が変わるため、上の部の配置と対戦カードを初期化します。保存した後に、配置と対戦カードの生成をやり直してください。</p>
+              </div>
+            ),
+            confirmText: "OK（初期化して保存する）",
+            confirmBg: "bg-orange-500 hover:bg-orange-600",
+            closeText: "キャンセル",
+            onConfirm: async () => { setDialog(null); await drawActionRef.current.saveSettings(true); },
+            onClose: () => setDialog(null)
+          });
+          return;
+        }
+        // 先に決勝側を初期化する（途中で失敗しても、新しい枠数に古い対戦カードが残る状態にならない）
+        const initClasses = advancement.toInit.map(c => c.oldName);
+        for (const step of [
+          () => supabase.from('matches').delete().eq('match_type', 'tournament').in('cls', initClasses),
+          () => supabase.from('entries').update({ tournamentposition: null }).in('cls', initClasses)
+        ]) {
+          const { error: initError } = await step();
+          if (initError) {
+            setDialog({ title: "設定を保存できません", message: "決勝トーナメントの配置を初期化できなかったため、保存を中止しました。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
+            fetchEntries();
+            fetchMatches();
+            return;
+          }
+        }
+        setMatches(prev => prev.filter(m => !(m.matchType === 'tournament' && initClasses.includes(m.cls))));
+        setEntries(prev => prev.map(e => initClasses.includes(e.cls) ? { ...e, tournamentPosition: null } : e));
+      }
+      const advancementByClass = { ...(config.advancementByClass || {}), ...advancement.carried };
+      if (Object.keys(advancement.carried).length > 0) setConfig(prev => ({ ...prev, advancementByClass: { ...(prev.advancementByClass || {}), ...advancement.carried } }));
 
       if (renameMap.length > 0) {
         // 試合の id には "M-旧クラス名-グループ-...", "T-旧クラス名-枠-枠", "T3-旧クラス名" のように
@@ -2652,7 +2768,7 @@ export default function App() {
         courts: config.courts,
         maincourts: config.mainCourts,
         fees: config.fees,
-        advancementcondition: serializeAdvancement(config),
+        advancementcondition: serializeAdvancement({ ...config, advancementByClass }),
         avgmatchduration: config.avgGameDuration,
         lunchbreakstart: config.lunchBreakStart,
         lunchbreakend: config.lunchBreakEnd,
@@ -3176,6 +3292,7 @@ export default function App() {
   const hasClassMatchStarted = (cls) => matches.some(m => m.cls === cls && (m.status !== 'waiting' || m.courtNumber !== null || isMatchScored(m)));
   // 確認ダイアログを表示している間に状態が変わることがあるため、「はい」を押した時点の最新の処理を呼び出せるようにする
   const drawActionRef = useRef({});
+  drawActionRef.current.saveSettings = handleSaveSettings;
 
   const showRegroupBlocked = (cls) => setDialog({
     title: "グループ変更不可",
@@ -3455,6 +3572,7 @@ export default function App() {
   // 不戦勝で上の段へ進んでいる組は、元の位置（その段の最も左の1回戦の枠）へ戻してから、配置し直す
   // change: { entryId, position }（positionがnullなら「未配置に戻す」）
   const rebuildTournamentWithChange = async (cls, change) => {
+    if (!(await ensureAdvancementSaved(cls))) return;
     // 上の段にいる組を、その段が受け持つ1回戦の枠のうち、空いている最も左の枠へ戻す
     // （動かす先の枠や、他の組がいる枠とは重ならないようにする。重なると、画面では空きに見える枠にいた組が押し出されてしまう）
     const taken = new Set();
@@ -3919,6 +4037,7 @@ export default function App() {
   };
 
   const handleAutoDrawTournament = async (confirmed = false) => {
+    if (!(await ensureAdvancementSaved(drawClass))) return;
     const classLeagueMatches = matches.filter(m => m.cls === drawClass && m.matchType === 'league');
     
     if (classLeagueMatches.length === 0) {
@@ -4271,6 +4390,7 @@ export default function App() {
 
   // 「決勝トーナメント対戦カードを生成」ボタン。置き忘れや未確定の同着があれば、確認してから生成する
   const handleGenerateTournamentClick = async (confirmed = false) => {
+    if (!(await ensureAdvancementSaved(drawClass))) return;
     const warnings = [];
     const unplaced = getUnplacedQualifiedEntries(drawClass);
     if (unplaced.length > 0) {
@@ -6130,7 +6250,7 @@ export default function App() {
   };
 
   // そのクラスの進出条件（各グループから進出する組数）。部ごとの指定があればそれ、無ければ標準の条件
-  const getAdvancementCondition = (cls) => normalizeAdvancement((config.advancementByClass || {})[cls] || config.advancementCondition);
+  const getAdvancementCondition = (cls) => advancementOf(config, cls);
   const getNumPerGroup = (cls) => (ADVANCEMENT_OPTIONS.find(o => o.value === getAdvancementCondition(cls)) || { perGroup: 2 }).perGroup;
 
   // 予選が全試合終了しているクラスについて、グループ順位が進出条件（上位1〜3位）に入っている組だけを返す。
@@ -7626,17 +7746,20 @@ export default function App() {
                 <div className="md:col-span-2 space-y-2">
                   <label className="block font-bold text-sm text-gray-700">決勝トーナメント進出条件（部ごと）</label>
                   {config.classes.map(cls => {
-                    const cond = normalizeAdvancement((config.advancementByClass || {})[cls] || config.advancementCondition);
+                    const cond = advancementOf(config, cls);
+                    const isLocked = !!getStartedTournamentMatch(cls);
                     return (
                       <div key={`adv-${cls}`} className="flex items-center gap-2 flex-wrap">
                         <span className="w-full sm:w-48 font-bold text-gray-700">{cls}</span>
                         <select
-                          className="flex-1 min-w-[16rem] p-2 border rounded focus:ring-2 focus:ring-[#2c5f4e] outline-none"
+                          className="flex-1 min-w-[16rem] p-2 border rounded focus:ring-2 focus:ring-[#2c5f4e] outline-none disabled:bg-gray-100 disabled:text-gray-500"
                           value={cond}
+                          disabled={isLocked}
                           onChange={e => setConfig({ ...config, advancementByClass: { ...(config.advancementByClass || {}), [cls]: e.target.value } })}
                         >
                           {ADVANCEMENT_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
                         </select>
+                        {isLocked && <span className="text-xs text-red-600 font-bold">🔒 決勝トーナメントが始まっているため変更できません</span>}
                       </div>
                     );
                   })}
@@ -9733,7 +9856,7 @@ export default function App() {
                       ['決勝トーナメントの枠（組み合わせ・不戦勝の組）を手動で変えたい', 'ドロー編成の「決勝トーナメント」タブでは、自動配置（「予選順位からトーナメント位置を自動初期反映」）と手動配置のどちらでもできます。手動では、予選が終わると、左の「未配置」に並ぶ決勝進出組を、ドラッグ（またはタップして枠をタップ）して、自由に配置できます（自動のボタンを押さずに、最初から手動で配置しても構いません）。自動で入った配置を、あとから手動で変えることもできます。埋まっている枠へ置くと、元にいた組は「未配置」に戻ります（入れ替えは2回の操作です）。決勝トーナメントの対戦カードを作成済みでも、まだ試合が始まっていなければ、枠を変えたときに確認画面が出て、対戦カードを新しい配置で作り直します（試合番号も振り直されます）。コートに置いた・結果が入った試合が1つでもあるクラスは、枠を変更できません。「予選順位からトーナメント位置を自動初期反映」を押し直した場合も、未開始なら対戦カードを作り直します。未配置の決勝進出組が残ったまま「決勝トーナメント対戦カードを生成」を押すと、確認画面が出ます。'],
                       ['予選リーグのグループを4つ以上に増やしたい／減らしたい', 'グループ一覧の右端にある「＋グループを追加」ボタンを押すと、次のグループ（D、E…）が空の状態で表示され、A〜Cと同様に組をドラッグ／タップで配置できます。組が0件で一番右端のグループには「✕」が表示され、押すとそのグループを非表示に戻せます（間のグループは削除できません）。'],
                       ['対戦カードを全部作り直したい', 'データ管理の「試合結果のみ初期化」で、エントリー情報を残したまま試合結果とコート進行状態だけをリセットできます。'],
-                      ['決勝トーナメントの枠数がおかしい', '決勝の枠数（2/4/8/16枠）は「グループ数×進出条件」から自動計算されます。進出条件はマスタ設定の「決勝トーナメント進出条件（部ごと）」で、部ごとに「1位のみ」「2位まで」「3位まで」から選べます。進出組数（グループ数×進出する順位の数）が16組を超える部（「3位まで」で6グループ以上など）は、決勝トーナメントを自動で配置できません。進出条件を変えるか、手動で配置してください。'],
+                      ['決勝トーナメントの枠数がおかしい', '決勝の枠数（2/4/8/16枠）は「グループ数×進出条件」から自動計算されます。進出条件はマスタ設定の「決勝トーナメント進出条件（部ごと）」で、部ごとに「1位のみ」「2位まで」「3位まで」から選べます。進出組数（グループ数×進出する順位の数）が16組を超える部（「3位まで」で6グループ以上など）は、決勝トーナメントを自動で配置できません。進出条件を変えるか、手動で配置してください。決勝トーナメントの試合が1つでも始まっている（コートに配置、または結果が入力されている）部は、進出条件を変更できません。始まっていなければ、保存のときに確認し、OKなら決勝トーナメントの枠と対戦カードを初期化します。'],
                       ['作業前にバックアップを取りたい', 'データ管理の「①データをローカルに退避」からJSONファイルとして保存できます。ファイルには、大会設定・エントリー・試合結果・審判の割り当てが含まれ、「②保存ファイルから復元」で元に戻せます（途中で失敗した場合は画面で知らせるので、同じファイルでもう一度復元してください）。テストデータ生成前には自動でバックアップの要否を確認するダイアログが出ます。'],
                       ['管理者パスワードを変更したい', 'マスタ設定の「管理者パスワードの変更」で、現在のパスワードと新しいパスワード（8文字以上）を入力して変更できます。変更後のパスワードは暗号化（ソルト付きハッシュ）して保存されます。初回のみ、Supabaseで「ALTER TABLE settings ADD COLUMN IF NOT EXISTS admin_password_hash text;」を実行する必要があります（未実行の場合は、変更時に手順が表示されます）。変更するまでは初期パスワードでログインできます。変更したパスワードは、テストDBに切り替えている間も同じものを使います。'],
                       ['管理者パスワードを忘れた', '現在のパスワードがわからないと画面からは変更できません。Supabaseの SQL Editor で「UPDATE settings SET admin_password_hash = NULL WHERE id = 1;」を実行すると、初期パスワードでログインできるようになります。ログイン後、すぐにマスタ設定の「管理者パスワードの変更」で新しいパスワードを設定してください。'],

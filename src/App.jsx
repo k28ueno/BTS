@@ -951,6 +951,33 @@ function NumberDraftInput({ value, onCommit, isValid, min = 1, ...props }) {
   );
 }
 
+// 日付の入力欄。年を手入力している途中（「0002年」「0202年」など）の値は反映せず、年がそろってから反映する。
+// 途中の値を反映すると「令和-1816年」のような日付になり、入力欄も空に戻ってしまう
+const MIN_INPUT_YEAR = 2019; // 令和元年
+const MAX_INPUT_YEAR = 2100;
+function DateDraftInput({ value, onCommit, ...props }) {
+  const [draft, setDraft] = useState(null); // 入力中の値（入力中でなければnull）
+  return (
+    <input
+      type="date"
+      {...props}
+      value={draft === null ? value : draft}
+      onChange={e => {
+        const next = e.target.value;
+        setDraft(next);
+        const year = parseInt(next.slice(0, next.indexOf('-')), 10);
+        if (next === '') {
+          // 日付を消したとき。入力の途中（年・月・日がそろっていない）で空になった場合は、まだ反映しない
+          if (!e.target.validity.badInput) onCommit('');
+        } else if (year >= MIN_INPUT_YEAR && year <= MAX_INPUT_YEAR) {
+          onCommit(next);
+        }
+      }}
+      onBlur={() => setDraft(null)}
+    />
+  );
+}
+
 export default function App() {
   const [currentTab, setCurrentTab] = useState('home'); 
   const [dashTab, setDashTab] = useState('matches');
@@ -8334,33 +8361,30 @@ export default function App() {
                 <div className="md:col-span-2"><label className="block font-bold text-sm mb-1 text-gray-700">大会名</label><input type="text" className="w-full p-2 border rounded focus:ring-2 focus:ring-[#2c5f4e] outline-none" value={config.title} onChange={e=>setConfig({...config, title: e.target.value})} /></div>
                 <div>
                   <label className="block font-bold text-sm mb-1 text-gray-700">開催日</label>
-                  <input
-                    type="date"
+                  <DateDraftInput
                     className="w-full p-2 border rounded focus:ring-2 focus:ring-[#2c5f4e] outline-none"
                     value={dateToInputValue(parseJapaneseFullDate(config.date))}
-                    onChange={e => setConfig({ ...config, date: formatJapaneseFullDate(inputValueToDate(e.target.value)) })}
+                    onCommit={v => setConfig(prev => ({ ...prev, date: formatJapaneseFullDate(inputValueToDate(v)) }))}
                   />
                   {config.date && <p className="text-xs text-gray-400 mt-1">表示: {config.date}</p>}
                 </div>
                 <div><label className="block font-bold text-sm mb-1 text-gray-700">会場</label><input type="text" className="w-full p-2 border rounded focus:ring-2 focus:ring-[#2c5f4e] outline-none" value={config.venue} onChange={e=>setConfig({...config, venue: e.target.value})} /></div>
                 <div>
                   <label className="block font-bold text-sm mb-1 text-gray-700">エントリー受付開始日</label>
-                  <input
-                    type="date"
+                  <DateDraftInput
                     className="w-full p-2 border rounded focus:ring-2 focus:ring-[#2c5f4e] outline-none"
                     value={dateToInputValue(getEntryPeriod(config).start)}
-                    onChange={e => setConfig({ ...config, entryStartDate: formatJapaneseFullDate(inputValueToDate(e.target.value)) })}
+                    onCommit={v => setConfig(prev => ({ ...prev, entryStartDate: formatJapaneseFullDate(inputValueToDate(v)) }))}
                   />
                   {config.entryStartDate && <p className="text-xs text-gray-400 mt-1">表示: {formatPeriodDate(config.entryStartDate, config)}</p>}
                   <p className="text-xs text-gray-500 mt-1">※未設定の場合、開始日の制限はかけません。</p>
                 </div>
                 <div>
                   <label className="block font-bold text-sm mb-1 text-gray-700">申込締切</label>
-                  <input
-                    type="date"
+                  <DateDraftInput
                     className="w-full p-2 border rounded focus:ring-2 focus:ring-[#2c5f4e] outline-none"
                     value={dateToInputValue(getEntryPeriod(config).deadline)}
-                    onChange={e => setConfig({ ...config, deadline: formatJapaneseFullDate(inputValueToDate(e.target.value)) })}
+                    onCommit={v => setConfig(prev => ({ ...prev, deadline: formatJapaneseFullDate(inputValueToDate(v)) }))}
                   />
                   {config.deadline && <p className="text-xs text-gray-400 mt-1">表示: {formatPeriodDate(config.deadline, config)}</p>}
                 </div>

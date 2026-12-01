@@ -1066,6 +1066,19 @@ export default function App() {
     return diff >= 2; // デュース有：2点差が必要（MAX点数未到達の間）
   };
 
+  // そのゲームの得点が、ルール上ありうる終わり方か（入力の誤りを見つけるため、保存するときだけ使う。
+  // 保存済みの結果の勝敗の判定には、従来どおりisGameCompleteを使う）
+  const isPossibleGameScore = (score1, score2, gameRule) => {
+    const s1 = Number(score1), s2 = Number(score2);
+    if (!Number.isInteger(s1) || !Number.isInteger(s2) || s1 < 0 || s2 < 0 || s1 === s2) return false;
+    const win = Math.max(s1, s2), lose = Math.min(s1, s2);
+    const { points, maxPoints, deuce } = gameRule;
+    if (!deuce || maxPoints <= points) return win === points; // 目標点数に先に到達した時点で終わる
+    if (win === points) return lose <= points - 2; // デュースにならずに終わる
+    if (win > maxPoints || win < points) return false;
+    return win - lose === 2 || (win === maxPoints && win - lose === 1); // デュース：2点差か、MAX点数に到達した時点で終わる
+  };
+
   // そのゲームの勝者（1 or 2）。未確定ならnull
   const getGameWinner = (score1, score2, gameRule) => {
     if (!isGameComplete(score1, score2, gameRule)) return null;
@@ -5747,6 +5760,19 @@ export default function App() {
       return;
     }
 
+    // ルール上ありえない点数（桁の押し間違いなど）は保存しない。入力画面は開いたままにする
+    const badGameIndex = cleanedGameScores.findIndex((g, i) => !isPossibleGameScore(g.team1, g.team2, getGameRule(matchRule, i)));
+    if (badGameIndex >= 0) {
+      const bad = cleanedGameScores[badGameIndex];
+      const badRule = getGameRule(matchRule, badGameIndex);
+      setDialog({
+        title: "点数を確認してください",
+        message: `${cleanedGameScores.length > 1 ? `第${badGameIndex + 1}ゲームの` : ''}「${bad.team1} - ${bad.team2}」は、試合ルール（${badRule.points}点・デュース${badRule.deuce ? 'あり' : 'なし'}・MAX${badRule.maxPoints}点）ではありえない点数です。入力し直してください。`,
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
+
     // 決勝トーナメントは、勝敗の変更が後の試合に影響しないことを、保存の前に確認する
     const tournamentChange = getTournamentChangePlan(targetMatch, resultCheck);
     if (tournamentChange.blockedBy) {
@@ -9679,6 +9705,7 @@ export default function App() {
                  <h4 className="font-extrabold text-xl text-gray-800 mb-4 flex items-center gap-2">⑦ よくある操作・困ったときは</h4>
                  <div className="space-y-3">
                     {[
+                      ['「点数を確認してください」と表示されて、スコアを保存できない', '試合ルール（点数・デュース・MAX点数）ではありえない点数（例：21点・MAX30点のデュースありで 25-10、35-10）は、押し間違いとみなして保存しません。入力し直してください。'],
                       ['スコアを間違えて入力してしまった', '該当試合の「スコア修正」ボタンからいつでもゲーム別に修正できます。「コート進行・スコア」画面のほか、「試合結果明細」画面の各行からも同じボタンで修正できます。ただし、その予選試合のクラスで決勝トーナメントの試合が1つでも始まっている（コートに配置、または結果が入力されている）場合は、組み合わせとの食い違いを防ぐため、予選の修正はできません（試合結果明細では「修正不可」と表示されます）。まだ始まっていなければ、予選の点数を変えるときに、そのクラスの決勝トーナメントの配置を初期化してよいかを確認し、OKなら枠・対戦カード・同じグループの抽選などで決めた順位を初期化して保存します（修正後に、配置と対戦カードの生成をやり直してください）。予選の結果を取り消す（スコア解除・戻る）と、そのクラスの決勝トーナメントの枠と対戦カード、同じグループの抽選などで決めた順位も、確認のうえで初期化します（決勝トーナメントの試合が1つでも始まっていると、予選の結果は取り消せません）。決勝トーナメントの試合は、点数だけの修正はいつでもできます。勝敗が変わる修正や取り消しは、後の試合（次の回戦・3位決定戦）が待機中の場合だけできます。勝者を変えると後の対戦カードの出場組が入れ替わり、取り消すと後の対戦カードが削除されるため、結果を入力し直してから対戦カードを生成し直してください。'],
                       ['当日急にペア（選手）が変わった', 'エントリー管理の「編集」で氏名・所属を変更して保存すれば、グループ分け・対戦カード・決勝トーナメント表・コートの審判表示などへそのまま反映されます（作り直し不要）。受付期間終了後でも、管理者による編集は可能です。'],
                       ['グループ分けをやり直したい', 'そのクラスの試合がまだ1つも始まっていなければ、組をドラッグ／タップで別グループへ移動するか、「組を自動ランダム振り分け」を押すと、確認のうえで対戦カードを作り直します（対戦カードがまだ無いときは、確認は出ません）。コートに置いた・結果が入った試合が1つでもあるクラスは、結果保護のため変更できません。欠場する組は「棄権」で処理してください。'],

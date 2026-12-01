@@ -5583,7 +5583,8 @@ export default function App() {
     return true;
   };
 
-  const handleResetScore = async (matchId, confirmed = false) => {
+  // askFirst：初期化するものが無くても、結果を消す前に確認する（コートカードの「戻る」用）
+  const handleResetScore = async (matchId, confirmed = false, askFirst = false) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
 
@@ -5614,6 +5615,21 @@ export default function App() {
     const tournamentChange = getTournamentChangePlan(targetMatch, null);
     if (tournamentChange.blockedBy) {
       showTournamentChangeBlocked(tournamentChange.blockedBy);
+      return;
+    }
+
+    if (askFirst && confirmed !== true) {
+      const scoreText = getScoreDisplayText(targetMatch);
+      const removedCount = tournamentChange.removeMatchIds.length;
+      setDialog({
+        title: "試合結果を消します",
+        message: `${typeof targetMatch.matchNo === 'number' ? `第${targetMatch.matchNo}試合 ` : ''}${getTeamNameWithClub(targetMatch.team1Id)} 対 ${getTeamNameWithClub(targetMatch.team2Id)}の結果${scoreText ? `（${scoreText}）` : ''}を消して、スコア入力の前に戻します。${removedCount > 0 ? `後の対戦カード${removedCount}件も削除します。` : ''}よろしいですか？`,
+        confirmText: "結果を消して戻す",
+        confirmBg: "bg-orange-500 hover:bg-orange-600",
+        closeText: "キャンセル",
+        onConfirm: async () => { setDialog(null); await drawActionRef.current.stepBack(matchId, true); },
+        onClose: () => setDialog(null)
+      });
       return;
     }
 
@@ -5706,14 +5722,17 @@ export default function App() {
   // 試合済（completed）から戻す場合はスコアの削除を別途行う必要がないよう、
   // 既存のスコア解除処理（handleResetScore）をそのまま利用してスコアもあわせてクリアする。
   // それ以外は状態だけをひとつ前へ戻し、コール前（calling）からさらに戻す場合はコート解除として扱う
-  const handleStepBackStatus = async (matchId) => {
+  // confirmed：試合結果を消すことを確認済み
+  const handleStepBackStatus = async (matchId, confirmed = false) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
 
     if (targetMatch.status === 'completed') {
-      await handleResetScore(matchId);
+      await handleResetScore(matchId, false, confirmed !== true);
       return;
     }
+    // 確認している間に、他の端末で既に戻されていた場合は、さらに戻さない
+    if (confirmed === true) return;
 
     const prevStatus = targetMatch.status === 'in_progress' ? 'recepted'
       : targetMatch.status === 'recepted' ? 'calling'
@@ -5730,6 +5749,8 @@ export default function App() {
       await supabase.from('matches').update({ status: prevStatus, in_progress_at: null }).eq('id', matchId);
     }
   };
+
+  drawActionRef.current.stepBack = handleStepBackStatus;
 
   // gameScores: [{team1, team2}, ...]（ゲームごとの得点）。試合ルールに従って勝敗が
   // 確定していない場合は保存しない
@@ -9735,7 +9756,7 @@ export default function App() {
                       ['参加費の区分（親子ペアなど）を追加・変更したい', 'マスタ設定の「参加費の区分（円/組）」で、区分名と金額を入力して「区分を追加」を押し、画面上部の「設定を保存」で反映します（例：親子ペア（大人＋中学生まで）3,000円）。追加した区分は、トップ画面の参加費の表示、エントリー登録・修正画面の選択肢、受付処理の参加費の合計に、自動で反映されます。区分はペア単位で1つ選びます。「一般」「高校生まで」は標準の区分のため、金額の変更だけができます（名前の変更・削除はできません）。追加した区分も、登録済みのエントリーが使っている間は削除できません。Excelインポートの「区分」列は、マスタ設定にある区分名とまったく同じ表記だけ受け付け、違う表記の行は、取り込まずに、理由を表示します（空欄は「一般」）。'],
                       ['参加者向けの「エントリー確認」で、名前が「○」で表示される', 'プライバシー保護のため、トップ画面の「確認」の検索結果では、お名前の名（下の名前）の先頭の1文字を「○」で伏せて表示しています（検索自体は、元のお名前の一部でできます）。管理画面のエントリー管理・受付処理では、お名前はそのまま表示されます。'],
                       ['「当日の進行状況・対戦表」を、パスワードを知っている人だけに見せたい', 'マスタ設定の「進行状況・対戦表の閲覧パスワード」に、4文字以上のパスワードを入力して「パスワードを設定」を押すと、トップ画面の「当日の進行状況・対戦表」を開くときに、入力が必要になります（その場で保存されます）。パスワードは、設定画面に表示されるので、あとから確認できます。解除すると、誰でも見られる状態に戻ります。管理者ログイン中は、入力なしで見られます。参加者は、一度入力すると、その端末では次から入力不要です（パスワードを変えると、再入力になります）。全角で入力されても、半角と同じに扱います（大文字・小文字は区別します）。初めて使うときは、Supabaseで表示されるSQL（settingsテーブルに viewer_password 列を追加するもの）を、一度だけ実行する必要があります。なお、これは画面上の入口で、データそのものを守る仕組みではありません（参加者向けの画面の閲覧を、ひと手間かけさせるためのものです）。'],
-                      ['コートの状態操作を間違えた（コールし忘れ・受付し忘れ等で先に進みすぎた）', 'コートカード右上の「戻る」ボタンでひとつ前の状態に戻せます。試合済から戻す場合はスコアも自動的にクリアされます。'],
+                      ['コートの状態操作を間違えた（コールし忘れ・受付し忘れ等で先に進みすぎた）', 'コートカード右上の「戻る」ボタンでひとつ前の状態に戻せます。試合済から戻す場合は、確認のうえでスコアも消えます。'],
                       ['受付状態を誤って「未」に戻してしまいそうで心配', '「済」から「未」に変更する操作（受付取消）は、確認ダイアログが表示されてから実行されます。「未」から「済」への通常の受付操作は従来通り即座に反映されます。'],
                     ].map(([q, a]) => (
                       <div key={q} className="border-l-4 border-[#2c5f4e] bg-gray-50 rounded-r-lg p-3">

@@ -3486,6 +3486,7 @@ export default function App() {
       confirmRegroup(targetEntry.cls, () => drawActionRef.current.moveEntryToGroup(entryId, targetGroup, true));
       return;
     }
+    if (targetEntry && matches.some(m => m.cls === targetEntry.cls) && !(await ensureClassNotStarted(targetEntry.cls))) return;
     const updatedEntries = entries.map(ent => ent.id === entryId ? { ...ent, group: targetGroup } : ent);
     setEntries(updatedEntries);
 
@@ -3541,9 +3542,15 @@ export default function App() {
     fetchMatches();
   };
 
-  const moveMatchToCourt = async (matchId, courtNum) => {
+  // approved：審判の割当を確認済みの場合の、確認した内容 { notes, courtNumber, status }
+  const moveMatchToCourt = async (matchId, courtNum, approved = null) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
+    // 確認している間に、他の端末でこの試合が配置・進行された
+    if (approved && (approved.courtNumber !== targetMatch.courtNumber || approved.status !== targetMatch.status)) {
+      showCourtConflict('この試合は、他の端末で既に配置または進行されています。');
+      return;
+    }
 
     // 既に同じコートにある試合を、同じコートへ置き直しても何も変わらない
     if (courtNum !== null && targetMatch.courtNumber !== null && Number(targetMatch.courtNumber) === Number(courtNum)) return;
@@ -3614,7 +3621,9 @@ export default function App() {
     // 他クラスへの応援依頼や本部スタッフ対応が必要になる場合は、配置前に管理者へ確認を求める
     if (courtNum !== null) {
       const wouldBeRef = getRefereeForMatch({ ...targetMatch, courtNumber: courtNum, manualReferee: null }, undefined, undefined, { ignoreLocked: true, ignoreMatchId: matchId });
-      if (wouldBeRef.substitutionNotes && wouldBeRef.substitutionNotes.length > 0) {
+      // 確認している間に状況が変わり、審判の割当が変わった場合は、もう一度確認する
+      const notes = JSON.stringify(wouldBeRef.substitutionNotes || []);
+      if (wouldBeRef.substitutionNotes && wouldBeRef.substitutionNotes.length > 0 && !(approved && approved.notes === notes)) {
         setDialog({
           title: "審判の割当を確認してください",
           message: (
@@ -3627,7 +3636,8 @@ export default function App() {
           ),
           confirmText: "配置する",
           confirmBg: "bg-orange-500 hover:bg-orange-600",
-          onConfirm: () => { setDialog(null); performMove(); },
+          // 確認した時点の最新の状態で、初めから判定し直す
+          onConfirm: () => { setDialog(null); drawActionRef.current.moveMatchToCourt(matchId, courtNum, { notes, courtNumber: targetMatch.courtNumber, status: targetMatch.status }); },
           onClose: () => setDialog(null)
         });
         return;
@@ -3761,6 +3771,8 @@ export default function App() {
     }
   };
 
+  drawActionRef.current.moveMatchToCourt = moveMatchToCourt;
+
   const handleCourtDrop = async (e, courtNum) => {
     e.preventDefault();
     const matchId = e.dataTransfer.getData('text/match-id');
@@ -3780,9 +3792,10 @@ export default function App() {
   const handleMatchStatusChange = async (matchId, newStatus) => {
     // 「試合受付」（in_progress開始）の時刻を記録し、スコア入力完了時刻との差分から
     // 実際の試合所要時間を平均試合時間の算出に使えるようにする
+    const targetMatch = matches.find(m => m.id === matchId);
+    if (!targetMatch || !(await ensureMatchUnchanged(targetMatch))) return;
     const inProgressAt = newStatus === 'in_progress' ? new Date().toISOString() : undefined;
-    const updated = matches.map(m => m.id === matchId ? { ...m, status: newStatus, ...(inProgressAt ? { inProgressAt } : {}) } : m);
-    setMatches(updated);
+    setMatches(prev => prev.map(m => m.id === matchId ? { ...m, status: newStatus, ...(inProgressAt ? { inProgressAt } : {}) } : m));
     if (isSupabaseConfigured) {
       await supabase.from('matches').update({ status: newStatus, ...(inProgressAt ? { in_progress_at: inProgressAt } : {}) }).eq('id', matchId);
     }
@@ -3792,7 +3805,7 @@ export default function App() {
   // 不戦勝で上の段へ進んでいる組は、元の位置（その段の最も左の1回戦の枠）へ戻してから、配置し直す
   // change: { entryId, position }（positionがnullなら「未配置に戻す」）
   const rebuildTournamentWithChange = async (cls, change) => {
-    if (!(await ensureAdvancementSaved(cls))) return;
+    if (!(await ensureAdvancementSaved(cls)) || !(await ensureClassNotStarted(cls, 'tournament'))) return;
     // 上の段にいる組を、その段が受け持つ1回戦の枠のうち、空いている最も左の枠へ戻す
     // （動かす先の枠や、他の組がいる枠とは重ならないようにする。重なると、画面では空きに見える枠にいた組が押し出されてしまう）
     const taken = new Set();
@@ -3832,6 +3845,8 @@ export default function App() {
     await generateTournamentMatches(cls, { entries: working, matches: remainingMatches });
   };
 
+  drawActionRef.current.rebuildTournament = rebuildTournamentWithChange;
+
   // 決勝トーナメントの対戦カードが既に作られているクラスで枠を動かそうとしたときの扱い。
   // 試合が始まっていれば動かせない。始まっていなければ、確認のうえで対戦カードを作り直す。
   // 対戦カードが無ければfalseを返し、呼び出し元が通常どおり枠を動かす
@@ -3847,7 +3862,7 @@ export default function App() {
       message: "対戦カードは作成済みですが、まだ試合は始まっていません。枠を変更すると、決勝トーナメントの対戦カードを、新しい配置で作り直します（試合番号も振り直されます）。よろしいですか？",
       confirmText: "変更して作り直す",
       confirmBg: "bg-orange-500 hover:bg-orange-600",
-      onConfirm: async () => { setDialog(null); await rebuildTournamentWithChange(cls, change); },
+      onConfirm: async () => { setDialog(null); await drawActionRef.current.rebuildTournament(cls, change); },
       onClose: () => setDialog(null)
     });
     return true;
@@ -4027,6 +4042,7 @@ export default function App() {
       confirmRegroup(drawClass, () => drawActionRef.current.autoDraw(true));
       return;
     }
+    if (!(await ensureClassNotStarted(drawClass))) return;
     const groups = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
     // 1グループ4組を標準とし、1グループあたりの組数が4に最も近くなるグループ数を選ぶ
     // （例：8組→2グループ、9組→2グループ（4・5組）、12組→3グループ。同程度なら少ない方）。最大8グループ
@@ -4403,7 +4419,8 @@ export default function App() {
       slotMapping = plan.map(p => ({ group: p.key, rank: p.rank, slot: p.slot }));
     }
 
-    const newEntries = [...entries];
+    if (!(await ensureClassNotStarted(drawClass, 'tournament'))) return;
+    const newEntries = entries.map(ent => ({ ...ent }));
     newEntries.forEach(ent => { if (ent.cls === drawClass) ent.tournamentPosition = null; });
 
     let assignedCount = 0;
@@ -5355,6 +5372,30 @@ export default function App() {
     return { involved, blocked };
   };
 
+  // 削除を確認したあとに、DBの最新の対戦カードで、削除してよいかを調べ直す（確認している間に、他の端末で試合が始まることがある）
+  // 返り値：削除する対戦カード。削除できない・確認できない場合は、案内を表示してnull
+  const getLatestInvolvedMatches = async (id, p1Name) => {
+    if (!isSupabaseConfigured) return getEntryDeletionPlan(id).involved;
+    await waitForMatchWrites();
+    const columns = 'id,match_type,status,court_number';
+    const results = await Promise.all([
+      supabase.from('matches').select(columns).eq('team1_id', id),
+      supabase.from('matches').select(columns).eq('team2_id', id)
+    ]);
+    if (results.some(r => r.error || !r.data)) {
+      setDialog({ title: "エラー", message: "対戦カードの状況を確認できなかったため、中止しました。通信状況を確認して再度お試しください。", onClose: () => setDialog(null) });
+      return null;
+    }
+    const rows = results.flatMap(r => r.data);
+    if (rows.some(m => m.match_type === 'tournament' || m.status !== 'waiting' || m.court_number != null)) {
+      setDialog({ title: "削除できません", message: `${p1Name} ペアは、試合が始まっている・結果が入力済み・決勝トーナメントの対戦カードがあるため、削除（取り消し）できません。`, onClose: () => setDialog(null) });
+      fetchEntries();
+      fetchMatches();
+      return null;
+    }
+    return rows;
+  };
+
   // エントリーと、それに紐づく待機中の対戦カードをDBと画面から削除する。DBの削除に失敗したらfalseを返す
   const deleteEntryAndMatches = async (id, involved) => {
     const matchIds = involved.map(m => m.id);
@@ -5387,7 +5428,9 @@ export default function App() {
       confirmText: "取消実行",
       confirmBg: "bg-red-600 hover:bg-red-700",
       onConfirm: async () => {
-        const deleted = await deleteEntryAndMatches(id, involved);
+        const latest = await getLatestInvolvedMatches(id, p1Name);
+        if (!latest) return;
+        const deleted = await deleteEntryAndMatches(id, latest);
         if (!deleted) {
           setDialog({ title: "エラー", message: "取り消しに失敗しました。通信状況を確認して再度お試しください。", onClose: () => setDialog(null) });
           return;
@@ -5421,7 +5464,9 @@ export default function App() {
       confirmText: "削除する",
       confirmBg: "bg-red-600 hover:bg-red-700",
       onConfirm: async () => {
-        const deleted = await deleteEntryAndMatches(id, involved);
+        const latest = await getLatestInvolvedMatches(id, p1Name);
+        if (!latest) return;
+        const deleted = await deleteEntryAndMatches(id, latest);
         setDialog(deleted ? null : { title: "エラー", message: "削除に失敗しました。通信状況を確認して再度お試しください。", onClose: () => setDialog(null) });
       },
       onClose: () => setDialog(null)
@@ -5431,7 +5476,7 @@ export default function App() {
   const toggleCheckIn = async (id, currentStatus) => {
     const newStatus = !currentStatus;
     const applyChange = async () => {
-      setEntries(entries.map(e => e.id === id ? {...e, checkedIn: newStatus} : e));
+      setEntries(prev => prev.map(e => e.id === id ? {...e, checkedIn: newStatus} : e));
       if (isSupabaseConfigured) {
         await supabase.from('entries').update({ checkedin: newStatus }).eq('id', id);
       }
@@ -5914,8 +5959,15 @@ export default function App() {
     fetchEntries();
     fetchMatches();
   };
-  // 他の端末で削除された・出場組が変わった試合だったときの案内（結果は保存しない）
-  const showMatchGone = (targetMatch, isDeleted) => {
+  // 試合の結果を比べるための文字列（未入力なら'open'）。確認している間に、他の端末で結果が変わっていないかを調べるために使う
+  const getResultSignature = (status, gameScores, forfeitWinnerId) => (status !== 'completed' ? 'open' : JSON.stringify([
+    String(forfeitWinnerId || ''),
+    (gameScores || []).map(g => [Number(g && g.team1), Number(g && g.team2)])
+  ]));
+  const signatureOf = (m) => getResultSignature(m.status, m.gameScores, m.forfeitWinnerId);
+
+  // 他の端末で削除された・出場組や結果が変わった試合だったときの案内（結果は保存しない）
+  const showMatchGone = (targetMatch, isDeleted, isResultChanged = false) => {
     const matchNo = typeof targetMatch.matchNo === 'number' ? `第${targetMatch.matchNo}試合` : 'この試合';
     setScoreModal(null);
     if (isDeleted) {
@@ -5929,7 +5981,7 @@ export default function App() {
     }
     setDialog({
       title: "保存していません",
-      message: `${matchNo}（${targetMatch.cls} ${getTeamNameWithClub(targetMatch.team1Id)} 対 ${getTeamNameWithClub(targetMatch.team2Id)}）は、他の端末で${isDeleted ? '削除された' : '出場組が変更された'}ため、操作を中止しました。結果は保存していません。最新の対戦カードを確認してください。`,
+      message: `${matchNo}（${targetMatch.cls} ${getTeamNameWithClub(targetMatch.team1Id)} 対 ${getTeamNameWithClub(targetMatch.team2Id)}）は、他の端末で${isDeleted ? '削除された' : isResultChanged ? '結果が入力または変更された' : '出場組が変更された'}ため、操作を中止しました。結果は保存していません。最新の対戦カードを確認してください。`,
       onClose: () => setDialog(null)
     });
     fetchEntries();
@@ -5939,14 +5991,54 @@ export default function App() {
   // 無い試合への書き込みは、エラーにならずに0件の更新で終わるため、確認しないと保存できたように見えてしまう
   const ensureMatchExists = async (targetMatch) => {
     if (!isSupabaseConfigured) return true;
-    const { data, error } = await supabase.from('matches').select('id,team1_id,team2_id').eq('id', targetMatch.id).maybeSingle();
+    await waitForMatchWrites();
+    const { data, error } = await supabase.from('matches').select('id,team1_id,team2_id,status,game_scores,forfeit_winner_id').eq('id', targetMatch.id).maybeSingle();
     if (error) {
       showResultSaveFailed();
       return false;
     }
     const isSameTeams = !!data && String(data.team1_id) === String(targetMatch.team1Id) && String(data.team2_id) === String(targetMatch.team2Id);
-    if (!isSameTeams) showMatchGone(targetMatch, !data);
-    return isSameTeams;
+    const isSameResult = !!data && getResultSignature(data.status, data.game_scores, data.forfeit_winner_id) === signatureOf(targetMatch);
+    if (!isSameTeams || !isSameResult) showMatchGone(targetMatch, !data, isSameTeams);
+    return isSameTeams && isSameResult;
+  };
+  // 保存に失敗したとき、画面の試合を、保存する前の内容に戻す
+  const restoreMatch = (targetMatch) => setMatches(prev => prev.map(m => m.id === targetMatch.id ? targetMatch : m));
+  // コートの試合を進める・戻す前に、DBの状態がこの画面と同じかを確認する（違えば、他の端末が先に操作している）
+  const ensureMatchUnchanged = async (targetMatch) => {
+    if (!isSupabaseConfigured) return true;
+    await waitForMatchWrites();
+    const { data, error } = await supabase.from('matches').select('id,status,court_number').eq('id', targetMatch.id).maybeSingle();
+    const sameCourt = !!data && (data.court_number == null ? targetMatch.courtNumber == null : Number(data.court_number) === Number(targetMatch.courtNumber));
+    if (!error && data && data.status === targetMatch.status && sameCourt) return true;
+    setDialog({
+      title: "操作を中止しました",
+      message: error
+        ? "現在の状況を確認できませんでした。通信状況を確認して、もう一度お試しください。"
+        : "この試合は、他の端末で既に操作されています。最新の状態を表示します。",
+      onClose: () => setDialog(null)
+    });
+    fetchEntries();
+    fetchMatches();
+    return false;
+  };
+  // 対戦カードを作り直す前に、他の端末でそのクラスの試合が始まっていないかを、DBの最新の状態で確認する
+  const ensureClassNotStarted = async (cls, matchType = null) => {
+    if (!isSupabaseConfigured) return true;
+    await waitForMatchWrites();
+    const query = supabase.from('matches').select('id,status,court_number').eq('cls', cls);
+    const { data, error } = await (matchType ? query.eq('match_type', matchType) : query);
+    if (!error && data && !data.some(m => m.status !== 'waiting' || m.court_number != null)) return true;
+    setDialog({
+      title: "操作を中止しました",
+      message: error || !data
+        ? "対戦カードの状況を確認できませんでした。通信状況を確認して、もう一度お試しください。"
+        : `【${cls}】の試合が、他の端末で始まっています（コートに配置、または結果が入力されています）。最新の状態を表示します。`,
+      onClose: () => setDialog(null)
+    });
+    fetchEntries();
+    fetchMatches();
+    return false;
   };
   // 試合結果は保存できたが、勝ち上がりの保存に失敗したときの案内
   const showAdvanceFailed = () => {
@@ -6052,9 +6144,14 @@ export default function App() {
   };
 
   // askFirst：初期化するものが無くても、結果を消す前に確認する（コートカードの「戻る」用）
-  const handleResetScore = async (matchId, confirmed = false, askFirst = false) => {
+  // openedMatch：確認を表示した時点の試合。確認している間に、他の端末で結果が変わっていれば中止する
+  const handleResetScore = async (matchId, confirmed = false, askFirst = false, openedMatch = null) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
+    if (openedMatch && signatureOf(openedMatch) !== signatureOf(targetMatch)) {
+      showMatchGone(targetMatch, false, true);
+      return;
+    }
 
     // 決勝トーナメントが始まっているクラスでは、予選の結果を取り消せない
     const startedMatch = targetMatch.matchType === 'league' ? getStartedTournamentMatch(targetMatch.cls) : null;
@@ -6073,7 +6170,7 @@ export default function App() {
         message: `この試合の結果を取り消すと、【${targetMatch.cls}】の${impactTexts.join('、')}も初期化します。予選の結果を入力し直した後に、配置と対戦カードの生成をやり直してください。よろしいですか？`,
         confirmText: "取り消して初期化する",
         confirmBg: "bg-orange-500 hover:bg-orange-600",
-        onConfirm: async () => { setDialog(null); await drawActionRef.current.resetScore(matchId, true); },
+        onConfirm: async () => { setDialog(null); await drawActionRef.current.resetScore(matchId, true, false, targetMatch); },
         onClose: () => setDialog(null)
       });
       return;
@@ -6095,7 +6192,7 @@ export default function App() {
         confirmText: "結果を消して戻す",
         confirmBg: "bg-orange-500 hover:bg-orange-600",
         closeText: "キャンセル",
-        onConfirm: async () => { setDialog(null); await drawActionRef.current.stepBack(matchId, true); },
+        onConfirm: async () => { setDialog(null); await drawActionRef.current.stepBack(matchId, true, targetMatch); },
         onClose: () => setDialog(null)
       });
       return;
@@ -6155,6 +6252,7 @@ export default function App() {
         return;
       }
       if (error) {
+        restoreMatch(targetMatch);
         setScoreModal(null);
         setDialog({ title: "取り消せませんでした", message: "試合結果の取り消しを保存できませんでした。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
         fetchEntries();
@@ -6197,12 +6295,12 @@ export default function App() {
   // 既存のスコア解除処理（handleResetScore）をそのまま利用してスコアもあわせてクリアする。
   // それ以外は状態だけをひとつ前へ戻し、コール前（calling）からさらに戻す場合はコート解除として扱う
   // confirmed：試合結果を消すことを確認済み
-  const handleStepBackStatus = async (matchId, confirmed = false) => {
+  const handleStepBackStatus = async (matchId, confirmed = false, openedMatch = null) => {
     const targetMatch = matches.find(m => m.id === matchId);
     if (!targetMatch) return;
 
     if (targetMatch.status === 'completed') {
-      await handleResetScore(matchId, false, confirmed !== true);
+      await handleResetScore(matchId, false, confirmed !== true, openedMatch);
       return;
     }
     // 確認している間に、他の端末で既に戻されていた場合は、さらに戻さない
@@ -6213,24 +6311,41 @@ export default function App() {
       : null;
 
     if (!prevStatus) {
-      await handleAssignCourt(matchId, null);
+      await handleReleaseCourt(matchId);
       return;
     }
 
-    const updated = matches.map(m => m.id === matchId ? { ...m, status: prevStatus, inProgressAt: null } : m);
-    setMatches(updated);
+    if (!(await ensureMatchUnchanged(targetMatch))) return;
+    setMatches(prev => prev.map(m => m.id === matchId ? { ...m, status: prevStatus, inProgressAt: null } : m));
     if (isSupabaseConfigured) {
       await supabase.from('matches').update({ status: prevStatus, in_progress_at: null }).eq('id', matchId);
     }
   };
 
+  // コートから外して待機に戻す。他の端末が先に進めていれば中止する
+  const handleReleaseCourt = async (matchId) => {
+    const targetMatch = matches.find(m => m.id === matchId);
+    if (!targetMatch || !(await ensureMatchUnchanged(targetMatch))) return;
+    await drawActionRef.current.assignCourt(matchId, null);
+  };
+
+  drawActionRef.current.assignCourt = handleAssignCourt;
   drawActionRef.current.stepBack = handleStepBackStatus;
 
   // gameScores: [{team1, team2}, ...]（ゲームごとの得点）。試合ルールに従って勝敗が
   // 確定していない場合は保存しない
   const handleSaveScore = async (matchId, gameScores, confirmed = false) => {
     const targetMatch = matches.find(m => m.id === matchId);
-    if (!targetMatch) return;
+    if (!targetMatch) {
+      // 入力している間に、他の端末で試合が削除された
+      if (scoreModal && scoreModal.match.id === matchId) showMatchGone(scoreModal.match, true);
+      return;
+    }
+    // 入力している間に、他の端末で結果が入力・変更されていれば、上書きしない
+    if (scoreModal && scoreModal.match.id === matchId && signatureOf(scoreModal.match) !== signatureOf(targetMatch)) {
+      showMatchGone(targetMatch, false, true);
+      return;
+    }
 
     // 終了した予選の修正は、決勝トーナメントの試合が1つでも始まっていれば禁止する（組み合わせと食い違うため）
     const isLeagueCorrection = targetMatch.matchType === 'league' && targetMatch.status === 'completed';
@@ -6326,10 +6441,12 @@ export default function App() {
         return;
       }
       if (error && isLeagueCorrection) {
+        restoreMatch(targetMatch);
         showLeagueChangeFailed("予選の結果の修正を保存できませんでした。通信状況を確認して、もう一度お試しください。");
         return;
       }
       if (error) {
+        restoreMatch(targetMatch);
         showResultSaveFailed();
         return;
       }
@@ -6379,9 +6496,17 @@ export default function App() {
 
   // 棄権による不戦勝処理。スコアではなくforfeitWinnerIdで結果を記録し、
   // 勝敗数には反映するが得失点差には影響させない（スコア解除でいつでも元に戻せる）
-  const handleForfeitMatch = async (matchId, loserId, confirmed = false) => {
+  // openedMatch：確認を表示した時点の試合。確認している間に、他の端末で結果が変わっていれば中止する
+  const handleForfeitMatch = async (matchId, loserId, confirmed = false, openedMatch = null) => {
     const targetMatch = matches.find(m => m.id === matchId);
-    if (!targetMatch) return;
+    if (!targetMatch) {
+      if (openedMatch) showMatchGone(openedMatch, true);
+      return;
+    }
+    if (openedMatch && signatureOf(openedMatch) !== signatureOf(targetMatch)) {
+      showMatchGone(targetMatch, false, true);
+      return;
+    }
     const winnerId = String(targetMatch.team1Id) === String(loserId) ? targetMatch.team2Id : targetMatch.team1Id;
 
     // 終了した予選の結果を棄権に変えるのも、点数の修正と同じ扱いにする
@@ -6394,7 +6519,7 @@ export default function App() {
     const leagueImpact = isLeagueCorrection && String(targetMatch.forfeitWinnerId) !== String(winnerId) ? getLeagueChangeImpact(targetMatch) : null;
     const needsInit = !!leagueImpact && leagueImpact.texts.length > 0;
     if (needsInit && confirmed !== true) {
-      confirmLeagueChange(targetMatch, leagueImpact, () => drawActionRef.current.forfeit(matchId, loserId, true));
+      confirmLeagueChange(targetMatch, leagueImpact, () => drawActionRef.current.forfeit(matchId, loserId, true, openedMatch));
       return;
     }
     if (!(await ensureMatchExists(targetMatch))) return;
@@ -6441,10 +6566,12 @@ export default function App() {
         return;
       }
       if (error && isLeagueCorrection) {
+        restoreMatch(targetMatch);
         showLeagueChangeFailed("予選の結果の修正を保存できませんでした。通信状況を確認して、もう一度お試しください。");
         return;
       }
       if (error) {
+        restoreMatch(targetMatch);
         showResultSaveFailed();
         return;
       }
@@ -6496,7 +6623,7 @@ export default function App() {
       message: `${getTeamNameWithClub(loserId)} を棄権とし、${getTeamNameWithClub(winnerId)} の不戦勝として記録します。よろしいですか？（後からでも「スコア解除」で取り消せます）`,
       confirmText: "不戦勝で確定する",
       confirmBg: "bg-orange-500 hover:bg-orange-600",
-      onConfirm: () => handleForfeitMatch(match.id, loserId),
+      onConfirm: () => drawActionRef.current.forfeit(match.id, loserId, false, match),
       onClose: () => setDialog(null)
     });
   };
@@ -9244,7 +9371,7 @@ export default function App() {
                {getHiddenCourtMatches().map(m => (
                  <div key={`hidden-${m.id}`} className="mb-4 bg-red-50 border border-red-300 text-red-800 px-4 py-2.5 rounded-lg text-sm font-bold flex items-center justify-between gap-3 flex-wrap">
                     <span>⚠️ 第{m.courtNumber}コートに試合が重なっています：{m.cls} {typeof m.matchNo === 'number' ? `第${m.matchNo}試合 ` : ''}{getTeamNameWithClub(m.team1Id)} 対 {getTeamNameWithClub(m.team2Id)}（コートに表示されていません）</span>
-                    <button onClick={() => handleAssignCourt(m.id, null)} className="text-xs bg-white border border-red-300 px-2 py-1 rounded shadow-xs">この試合を待機に戻す</button>
+                    <button onClick={() => handleReleaseCourt(m.id)} className="text-xs bg-white border border-red-300 px-2 py-1 rounded shadow-xs">この試合を待機に戻す</button>
                  </div>
                ))}
 

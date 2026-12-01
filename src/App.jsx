@@ -5832,6 +5832,36 @@ export default function App() {
     setDialog({ title: "変更完了", message: "管理者パスワードを変更しました。次回のログインから新しいパスワードが必要です。", onClose: () => setDialog(null) });
   };
 
+  // 管理者ログインの枠（台数分の行）のうち、空いているものを1つ取る。通信できない場合はthrowする
+  // 返り値：slot＝取れた枠（空きが無ければnull）／slotRowMissing＝枠の行が無く、作成もできなかった
+  const claimAdminSlot = async () => {
+    const { data: rows, error: readError } = await supabase.from('admin_session').select('*').in('id', ADMIN_SESSION_SLOT_IDS);
+    if (readError) throw readError;
+    const rowById = new Map((rows || []).map(r => [r.id, r]));
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const nowIso = new Date().toISOString();
+    let slotRowMissing = false;
+    for (const slotId of ADMIN_SESSION_SLOT_IDS) {
+      const row = rowById.get(slotId);
+      if (!row) {
+        // 2台目以降の枠の行が未作成の場合は作成を試みる（作成できない＝権限の都合などの場合は、SQLでの準備を案内する）
+        const { error: insertError } = await supabase.from('admin_session').insert({ id: slotId, token, updated_at: nowIso });
+        if (!insertError) return { slot: slotId, token, slotRowMissing };
+        slotRowMissing = true;
+        continue;
+      }
+      const isFree = !row.token || (Date.now() - new Date(row.updated_at).getTime() >= ADMIN_SESSION_STALE_MS);
+      if (!isFree) continue;
+      // 他の端末が同時に同じ枠を取りに来ても片方だけが成功するよう、読み取った時点の状態と一致する場合だけ更新する
+      let claim = supabase.from('admin_session').update({ token, updated_at: nowIso }).eq('id', slotId);
+      claim = row.token ? claim.eq('token', row.token) : claim.is('token', null);
+      const { data: claimed, error: claimError } = await claim.select();
+      if (claimError) throw claimError;
+      if (claimed && claimed.length === 1) return { slot: slotId, token, slotRowMissing };
+    }
+    return { slot: null, token: null, slotRowMissing };
+  };
+
   const handleAdminLogin = async (e) => {
     e.preventDefault();
     let passwordOk = false;
@@ -5849,30 +5879,7 @@ export default function App() {
 
     if (isSupabaseConfigured) {
       try {
-        const { data: rows, error: readError } = await supabase.from('admin_session').select('*').in('id', ADMIN_SESSION_SLOT_IDS);
-        if (readError) throw readError;
-        const rowById = new Map((rows || []).map(r => [r.id, r]));
-        const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        const nowIso = new Date().toISOString();
-        let claimedSlot = null;
-        let slotRowMissing = false;
-        for (const slotId of ADMIN_SESSION_SLOT_IDS) {
-          const row = rowById.get(slotId);
-          if (!row) {
-            // 2台目以降の枠の行が未作成の場合は作成を試みる（作成できない＝権限の都合などの場合は、SQLでの準備を案内する）
-            const { error: insertError } = await supabase.from('admin_session').insert({ id: slotId, token, updated_at: nowIso });
-            if (!insertError) { claimedSlot = slotId; break; }
-            slotRowMissing = true;
-            continue;
-          }
-          const isFree = !row.token || (Date.now() - new Date(row.updated_at).getTime() >= ADMIN_SESSION_STALE_MS);
-          if (!isFree) continue;
-          // 他の端末が同時に同じ枠を取りに来ても片方だけが成功するよう、読み取った時点の状態と一致する場合だけ更新する
-          let claim = supabase.from('admin_session').update({ token, updated_at: nowIso }).eq('id', slotId);
-          claim = row.token ? claim.eq('token', row.token) : claim.is('token', null);
-          const { data: claimed, error: claimError } = await claim.select();
-          if (!claimError && claimed && claimed.length === 1) { claimedSlot = slotId; break; }
-        }
+        const { slot: claimedSlot, token, slotRowMissing } = await claimAdminSlot();
         if (claimedSlot === null) {
           setDialog({
             title: "ログイン不可",
@@ -5904,16 +5911,51 @@ export default function App() {
   // ページを離れる/タブを閉じるなどでハートビートが途絶えた場合はADMIN_SESSION_STALE_MS後に他端末がログイン可能になる
   useEffect(() => {
     if (!isAdminLoggedIn || !isSupabaseConfigured) return;
-    const beat = () => {
-      if (adminSessionTokenRef.current) {
-        // supabase-jsのクエリは、awaitや.then()で結果を受け取るまで送信されない。呼び出すだけでは生存確認が届かず、
-        // 管理者のロックが約1分で「異常終了」と見なされて、他の端末に奪われてしまうため、必ず実行する
-        supabase.from('admin_session').update({ updated_at: new Date().toISOString() }).eq('id', adminSessionSlotRef.current || 1).eq('token', adminSessionTokenRef.current).then(() => {});
+    let isBeating = false;
+    let isStopped = false;
+    const beat = async () => {
+      if (isBeating) return;
+      isBeating = true;
+      try {
+        const token = adminSessionTokenRef.current;
+        if (token) {
+          const { data, error } = await supabase.from('admin_session').update({ updated_at: new Date().toISOString() }).eq('id', adminSessionSlotRef.current || 1).eq('token', token).select('id');
+          if (error || !data || data.length > 0) return; // 通信の失敗では判断しない
+        }
+        // 自分の枠が無い（パソコンのスリープなどで生存確認が途絶え、他の端末に取られた／画面を離れたときに解放された／
+        // ログイン時に確認できなかった）。空いている枠があれば取り直し、無ければログアウトする
+        if (isStopped || adminSessionTokenRef.current !== token) return;
+        const claimed = await claimAdminSlot();
+        if (claimed.slot !== null) {
+          if (isStopped || !adminLoggedInRef.current) {
+            await supabase.from('admin_session').update({ token: null }).eq('id', claimed.slot).eq('token', claimed.token);
+            return;
+          }
+          adminSessionTokenRef.current = claimed.token;
+          adminSessionSlotRef.current = claimed.slot;
+          return;
+        }
+        if (isStopped || claimed.slotRowMissing) return;
+        adminSessionTokenRef.current = null;
+        logoutAdmin();
+        setCurrentTab('home');
+        setDialog({ title: "ログアウトしました", message: `この端末の管理者ログインの枠が、他の端末に使われました（パソコンのスリープなどで、約1分以上通信が途絶えると、他の端末がログインできるようになります）。同時にログインできるのは${ADMIN_MAX_SESSIONS}台までです。続ける場合は、他の端末をログアウトしてから、もう一度ログインしてください。`, onClose: () => setDialog(null) });
+      } catch (err) {
+        console.error('管理者ログインの枠の確認に失敗しました:', err);
+      } finally {
+        isBeating = false;
       }
     };
     beat();
     const interval = setInterval(beat, ADMIN_HEARTBEAT_MS);
-    return () => clearInterval(interval);
+    // スリープや別タブから戻ったときは、次の生存確認を待たずに確かめる
+    const onVisible = () => { if (document.visibilityState === 'visible') beat(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      isStopped = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [isAdminLoggedIn]);
 
   // タブを閉じる・ページを離れる（リロード含む）際に、ハートビート切れを待たず即座にロックを解放する。

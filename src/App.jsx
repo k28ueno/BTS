@@ -1289,6 +1289,20 @@ export default function App() {
     return occupied;
   };
 
+  // 他のコートで、今まさに試合中（コール前を含む）か審判中の組。直前の試合の勝者・敗者をそのまま審判にしてよいかの判定に使う。
+  // （getAllOccupiedRefereeIdsは「審判の予定」も含むため、代わりの審判を探すときにだけ使う）
+  const getBusyIdsOnOtherCourts = (currentCourtNum, extraOccupiedIds, ignoreMatchId = null) => {
+    const busy = new Set(extraOccupiedIds || []);
+    matches.forEach(x => {
+      if (x.id === ignoreMatchId || x.courtNumber === null || Number(x.courtNumber) === Number(currentCourtNum)) return;
+      if (x.status !== 'calling' && x.status !== 'recepted' && x.status !== 'in_progress') return;
+      const ref = lockedReferees[x.id] || {};
+      const manual = x.manualReferee || {};
+      [x.team1Id, x.team2Id, ref.mainId, ref.lineId, manual.mainId, manual.lineId].forEach(id => { if (id && id !== 'STAFF') busy.add(String(id)); });
+    });
+    return busy;
+  };
+
   const STAFF_REFEREE_LABEL = "本部スタッフへ審判を依頼";
 
   // 決勝トーナメントの「審判を担当できる敗退ペア」のプールを返す。
@@ -1456,11 +1470,22 @@ export default function App() {
       const t1 = m.status !== 'completed' ? String(m.team1Id) : null;
       const t2 = m.status !== 'completed' ? String(m.team2Id) : null;
       const substitutionNotes = [];
+      // 終わった試合の審判（過去の記録）を求めるときは、現在の状況では判定しない
+      const busyIds = m.status !== 'completed'
+        ? getBusyIdsOnOtherCourts(m.courtNumber, extraOccupiedIds, options.ignoreMatchId || m.id)
+        : new Set();
+
+      // 直前の試合の勝者・敗者が、この試合の審判を務められない理由（務められるならnull）
+      const getUnavailableReason = (roleId) => {
+        if (String(roleId) === t1 || String(roleId) === t2) return '直後に連戦になるため';
+        if (busyIds.has(String(roleId))) return '他のコートで試合中または審判中のため';
+        return null;
+      };
 
       const resolveRole = (roleId, roleText, roleLabel, otherRoleId) => {
         if (!roleId) return { id: roleId, text: roleText };
-        const selfMatch = String(roleId) === t1 || String(roleId) === t2;
-        if (!selfMatch) {
+        const unavailableReason = getUnavailableReason(roleId);
+        if (!unavailableReason) {
           return { id: roleId, text: roleText };
         }
         const excludeIds = new Set([t1, t2, otherRoleId ? String(otherRoleId) : null].filter(Boolean));
@@ -1470,7 +1495,7 @@ export default function App() {
           const newText = label(sub);
           // 同クラス内（他グループ含む）への交代は原則の範囲内として無警告。他クラスへの応援依頼のみ通知する
           if (sub.cls !== m.cls) {
-            substitutionNotes.push(`${roleLabel}は本来${roleText}ですが、直後に連戦になるため${newText}に交代しました`);
+            substitutionNotes.push(`${roleLabel}は本来${roleText}ですが、${unavailableReason}${newText}に交代しました`);
           }
           return { id: sub.id, text: newText };
         }

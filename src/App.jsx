@@ -5605,6 +5605,40 @@ export default function App() {
     fetchEntries();
     fetchMatches();
   };
+  // 他の端末で削除された・出場組が変わった試合だったときの案内（結果は保存しない）
+  const showMatchGone = (targetMatch, isDeleted) => {
+    const matchNo = typeof targetMatch.matchNo === 'number' ? `第${targetMatch.matchNo}試合` : 'この試合';
+    setScoreModal(null);
+    if (isDeleted) {
+      // 全件が削除された場合は、取り直しでは画面から消えないため、ここで取り除く
+      setMatches(prev => prev.filter(m => m.id !== targetMatch.id));
+      setLockedReferees(prev => {
+        const next = { ...prev };
+        delete next[targetMatch.id];
+        return next;
+      });
+    }
+    setDialog({
+      title: "保存していません",
+      message: `${matchNo}（${targetMatch.cls} ${getTeamNameWithClub(targetMatch.team1Id)} 対 ${getTeamNameWithClub(targetMatch.team2Id)}）は、他の端末で${isDeleted ? '削除された' : '出場組が変更された'}ため、操作を中止しました。結果は保存していません。最新の対戦カードを確認してください。`,
+      onClose: () => setDialog(null)
+    });
+    fetchEntries();
+    fetchMatches();
+  };
+  // 結果を書き込む前に、その試合がDBに残っていて、出場組も同じかを確認する。
+  // 無い試合への書き込みは、エラーにならずに0件の更新で終わるため、確認しないと保存できたように見えてしまう
+  const ensureMatchExists = async (targetMatch) => {
+    if (!isSupabaseConfigured) return true;
+    const { data, error } = await supabase.from('matches').select('id,team1_id,team2_id').eq('id', targetMatch.id).maybeSingle();
+    if (error) {
+      showResultSaveFailed();
+      return false;
+    }
+    const isSameTeams = !!data && String(data.team1_id) === String(targetMatch.team1Id) && String(data.team2_id) === String(targetMatch.team2Id);
+    if (!isSameTeams) showMatchGone(targetMatch, !data);
+    return isSameTeams;
+  };
   // 試合結果は保存できたが、勝ち上がりの保存に失敗したときの案内
   const showAdvanceFailed = () => {
     setScoreModal(null);
@@ -5758,6 +5792,8 @@ export default function App() {
       return;
     }
 
+    if (!(await ensureMatchExists(targetMatch))) return;
+
     // 決勝側を先に初期化する（途中で失敗しても、予選の結果が無いのに枠だけが残る状態にならない）
     if (impactTexts.length > 0 && !(await clearLeagueDependents(leagueImpact))) {
       setScoreModal(null);
@@ -5796,7 +5832,7 @@ export default function App() {
     }
 
     if (isSupabaseConfigured) {
-      const { error } = await supabase.from('matches').update({
+      const { data: savedRows, error } = await supabase.from('matches').update({
         team1_score: null,
         team2_score: null,
         game_scores: [],
@@ -5804,7 +5840,11 @@ export default function App() {
         completed_at: null,
         status: newStatus,
         ...(isBackToWaiting ? getWaitingClearColumns() : {})
-      }).eq('id', matchId);
+      }).eq('id', matchId).select('id');
+      if (!error && savedRows && savedRows.length === 0) {
+        showMatchGone(targetMatch, true);
+        return;
+      }
       if (error) {
         setScoreModal(null);
         setDialog({ title: "取り消せませんでした", message: "試合結果の取り消しを保存できませんでした。通信状況を確認して、もう一度お試しください。", onClose: () => setDialog(null) });
@@ -5935,6 +5975,7 @@ export default function App() {
       confirmLeagueChange(targetMatch, leagueImpact, () => drawActionRef.current.saveScore(matchId, gameScores, true));
       return;
     }
+    if (!(await ensureMatchExists(targetMatch))) return;
     if (needsInit && !(await clearLeagueDependents(leagueImpact))) {
       showLeagueChangeFailed("決勝トーナメントの配置を初期化できなかったため、予選の結果の修正を中止しました。通信状況を確認して、もう一度お試しください。");
       return;
@@ -5962,7 +6003,7 @@ export default function App() {
     } : m));
 
     if (isSupabaseConfigured) {
-      const { error } = await supabase.from('matches').update({
+      const { data: savedRows, error } = await supabase.from('matches').update({
         team1_score: null,
         team2_score: null,
         game_scores: cleanedGameScores,
@@ -5970,7 +6011,11 @@ export default function App() {
         forfeit_winner_id: null,
         status: 'completed',
         ...(completedAt ? { completed_at: completedAt } : {})
-      }).eq('id', matchId);
+      }).eq('id', matchId).select('id');
+      if (!error && savedRows && savedRows.length === 0) {
+        showMatchGone(targetMatch, true);
+        return;
+      }
       if (error && isLeagueCorrection) {
         showLeagueChangeFailed("予選の結果の修正を保存できませんでした。通信状況を確認して、もう一度お試しください。");
         return;
@@ -6043,6 +6088,7 @@ export default function App() {
       confirmLeagueChange(targetMatch, leagueImpact, () => drawActionRef.current.forfeit(matchId, loserId, true));
       return;
     }
+    if (!(await ensureMatchExists(targetMatch))) return;
     if (needsInit && !(await clearLeagueDependents(leagueImpact))) {
       showLeagueChangeFailed("決勝トーナメントの配置を初期化できなかったため、予選の結果の修正を中止しました。通信状況を確認して、もう一度お試しください。");
       return;
@@ -6070,13 +6116,17 @@ export default function App() {
     } : m));
 
     if (isSupabaseConfigured) {
-      const { error } = await supabase.from('matches').update({
+      const { data: savedRows, error } = await supabase.from('matches').update({
         team1_score: null,
         team2_score: null,
         game_scores: [],
         forfeit_winner_id: winnerId,
         status: 'completed'
-      }).eq('id', matchId);
+      }).eq('id', matchId).select('id');
+      if (!error && savedRows && savedRows.length === 0) {
+        showMatchGone(targetMatch, true);
+        return;
+      }
       if (error && isLeagueCorrection) {
         showLeagueChangeFailed("予選の結果の修正を保存できませんでした。通信状況を確認して、もう一度お試しください。");
         return;

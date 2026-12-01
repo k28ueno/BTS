@@ -5308,6 +5308,13 @@ export default function App() {
   // インポートされた行は常にすべて新規エントリーとして追加する。既存エントリーを
   // 更新したい場合はエントリー管理の「編集」から個別に行う
   // 実際の反映はその次の確認ダイアログでの承認後（applyImportedEntries）に行う
+  // Excelの電話番号。数値のセルは先頭の0が欠けるため、0で始まらない9・10桁の数字には、0を補う
+  const restorePhoneNumber = (value) => {
+    const text = String(value ?? '').normalize('NFKC').trim();
+    if (/^[1-9]\d{8,9}$/.test(text)) return formatPhoneNumber(`0${text}`);
+    return /^[\d\s()‐‑‒–—―−ー-]+$/.test(text) ? formatPhoneNumber(text) : text;
+  };
+
   // 同じ組かどうかを比べるための文字列（クラスと2人の氏名。空白・全角半角の違いと、2人の順番の違いは無視する）
   const getPairKey = (cls, name1, name2) => {
     const norm = (t) => String(t || '').normalize('NFKC').replace(/\s+/g, '');
@@ -5368,7 +5375,7 @@ export default function App() {
         p2LastFurigana: String(getCell(row, 'p2LastFurigana') ?? '').trim(),
         p2FirstFurigana: String(getCell(row, 'p2FirstFurigana') ?? '').trim(),
         feeCategory: feeCategoryText,
-        contact: String(getCell(row, 'contact') ?? '').trim(),
+        contact: restorePhoneNumber(getCell(row, 'contact')),
         email: String(getCell(row, 'email') ?? '').trim(),
         checkedIn: false // 受付済はインポート対象外。実際の受付処理は当日「受付処理」画面から行う
       };

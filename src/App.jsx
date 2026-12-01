@@ -362,7 +362,8 @@ const verifyAdminPassword = async (password, storedHash) => {
 };
 // 保存済みハッシュを取得する。列が未作成（SQL未実行）の場合のみ「未設定」として空文字を返し、
 // 通信エラー等ではthrowする（エラー時に初期パスワードで通ってしまうのを防ぐ）
-const isMissingHashColumnError = (error) => !!error && (error.code === '42703' || error.code === 'PGRST204' || /admin_password_hash/.test(error.message || ''));
+// （権限のエラーなども列名を含むことがあるため、列が無いことを示すものだけを対象にする）
+const isMissingHashColumnError = (error) => !!error && (error.code === '42703' || error.code === 'PGRST204');
 const fetchAdminPasswordHash = async () => {
   if (!isSupabaseConfigured) return '';
   const { data, error } = await supabaseClient.from('settings').select('admin_password_hash').eq('id', 1).maybeSingle();
@@ -370,7 +371,9 @@ const fetchAdminPasswordHash = async () => {
     if (isMissingHashColumnError(error)) return '';
     throw error;
   }
-  return (data && data.admin_password_hash) || '';
+  // 設定の行を読めない場合を「未設定」とみなすと、変更済みでも初期パスワードで入れてしまうため、エラーにする
+  if (!data) throw new Error('設定の行（id=1）を読み取れません');
+  return data.admin_password_hash || '';
 };
 
 // 管理者ログインの排他制御・自動ログオフに関する定数
@@ -5578,7 +5581,8 @@ export default function App() {
     if (next === current) { fail('新しいパスワードが現在のパスワードと同じです。'); return; }
     if (!(window.crypto && window.crypto.subtle)) { fail('このブラウザ・接続ではパスワードの暗号化ができません（HTTPSまたはlocalhostで開いてください）。'); return; }
 
-    const { error } = await supabaseClient.from('settings').update({ admin_password_hash: await hashAdminPassword(next) }).eq('id', 1);
+    const { data: updatedRows, error } = await supabaseClient.from('settings').update({ admin_password_hash: await hashAdminPassword(next) }).eq('id', 1).select('id');
+    if (!error && (!updatedRows || updatedRows.length === 0)) { fail('設定の行を更新できなかったため、パスワードは変更されていません。'); return; }
     if (error) {
       if (isMissingHashColumnError(error)) {
         setDialog({

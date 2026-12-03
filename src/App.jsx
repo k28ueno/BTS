@@ -1930,6 +1930,10 @@ export default function App() {
   };
 
   const getSortedWaitingMatches = () => getWaitingMatchPlan().list;
+  // 優先対戦リストで「1,2部を除く」にチェックしたとき、1部・2部の待機中の試合をリストに出さない（表示だけで、試合には影響しない）
+  const [excludeUpperClasses, setExcludeUpperClasses] = useState(false);
+  const isUpperClass = (cls) => /^[12]部/.test(String(cls || '').normalize('NFKC'));
+  const getListedWaitingMatches = () => getSortedWaitingMatches().filter(m => !(excludeUpperClasses && isUpperClass(m.cls)));
 
   // 優先対戦リストの並び順と、先頭に出す「〇コート向け」の候補（試合ID→コート番号）を返す
   const getWaitingMatchPlan = () => {
@@ -9801,7 +9805,13 @@ export default function App() {
                </div>
 
                <div>
-                  <h4 className="font-bold text-sm text-gray-700 mb-3 border-l-4 border-blue-500 pl-2">📋 優先対戦リスト (待機中の試合)</h4>
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                     <h4 className="font-bold text-sm text-gray-700 border-l-4 border-blue-500 pl-2">📋 優先対戦リスト (待機中の試合)</h4>
+                     <label className="flex items-center gap-1.5 text-sm font-bold text-gray-700 cursor-pointer whitespace-nowrap">
+                        <input type="checkbox" className="w-4 h-4" checked={excludeUpperClasses} onChange={e => setExcludeUpperClasses(e.target.checked)} />
+                        1,2部を除く
+                     </label>
+                  </div>
                   <div
                     className="bg-white rounded-xl border p-4 shadow-sm max-h-[500px] overflow-y-auto lg:max-h-none lg:overflow-visible"
                     onDragOver={(e) => {
@@ -9815,9 +9825,9 @@ export default function App() {
                       }
                     }}
                   >
-                     {getSortedWaitingMatches().length > 0 ? (
+                     {getListedWaitingMatches().length > 0 ? (
                         <div className="grid grid-cols-1 gap-3">
-                           {getSortedWaitingMatches().map((m, displayIndex) => {
+                           {getListedWaitingMatches().map((m, displayIndex) => {
                               const busyMap = getBusyTeamDetails();
                               const team1Busy = busyMap.get(String(m.team1Id));
                               const team2Busy = busyMap.get(String(m.team2Id));
@@ -9913,6 +9923,8 @@ export default function App() {
                                     対戦カードを一括生成
                                  </button>
                               </div>
+                           ) : excludeUpperClasses && getSortedWaitingMatches().length > 0 ? (
+                              <div>1部・2部を除くと、待機中の試合はありません。</div>
                            ) : (
                               <div>すべての試合がコート割り当て済み、または終了しています。</div>
                            )}

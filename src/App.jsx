@@ -730,16 +730,23 @@ const ENTRY_DEADLINE_PASSED_MESSAGE = (config) => `申込締切（${formatPeriod
 // シミュレーション用：残りの試合を、指定した面数のコートへ順に入れて、すべて終わるまでの時間（分）を求める。
 // tasks: [{ duration: 所要時間（分）, needs: [先に終わる必要がある試合], teams: [出場する組のID], depth: 勝ち上がりで後に続く回戦数 }]
 // コートが空くたびに、始められる試合（前の試合が終わり、出場する組が試合中でないもの）を入れる。
-// 後に長く続く試合と、残りの試合が多い組の試合を優先する
-function runCourtSchedule(tasks, courtCount) {
+// 後に長く続く試合と、残りの試合が多い組の試合を優先する。
+// options.refereeChain：予選の審判を「同じコートで直前に試合をした2組」に固定する。その2組は、次の試合の間は審判のため
+// 試合に出られない。次の試合には、その2組が出ない試合を優先して入れる（出る場合や、他のコートで試合中の場合は、
+// 代わりの組が審判をするものとして、その組は数えない）。そのコートで最初の試合の審判は、空いている組が務めるものとして数えない
+function runCourtSchedule(tasks, courtCount, options = {}) {
   if (courtCount < 1) return 0;
+  const refereeChain = !!options.refereeChain;
   const state = tasks.map(task => ({ ...task, task, started: false }));
   const done = new Set();
   const busyTeams = new Set();
+  const lastTeams = Array.from({ length: courtCount }, () => []); // コートごとの、直前に試合をした組（次の試合の審判）
   let running = [];
   let time = 0;
   while (done.size < tasks.length) {
-    while (running.length < courtCount) {
+    for (let court = 0; court < courtCount; court++) {
+      if (running.some(r => r.court === court)) continue;
+      const referees = refereeChain ? lastTeams[court].filter(id => !busyTeams.has(id)) : [];
       // まだ始めていない試合の時間を、組ごとに合計する
       const load = new Map();
       state.forEach(t => { if (!t.started) (t.teams || []).forEach(id => load.set(id, (load.get(id) || 0) + t.duration)); });
@@ -748,20 +755,25 @@ function runCourtSchedule(tasks, courtCount) {
       state.forEach(t => {
         if (t.started || !(t.needs || []).every(n => done.has(n)) || (t.teams || []).some(id => busyTeams.has(id))) return;
         const loads = (t.teams || []).map(id => load.get(id) || 0);
-        const key = [(t.depth || 0) * t.duration, Math.max(0, ...loads), loads.reduce((a, b) => a + b, 0), t.duration];
+        const freeOfReferees = (t.teams || []).some(id => referees.includes(id)) ? 0 : 1;
+        const key = [freeOfReferees, (t.depth || 0) * t.duration, Math.max(0, ...loads), loads.reduce((a, b) => a + b, 0), t.duration];
         const diff = bestKey ? key.findIndex((v, i) => v !== bestKey[i]) : -1;
         if (!bestKey || (diff >= 0 && key[diff] > bestKey[diff])) { best = t; bestKey = key; }
       });
-      if (!best) break;
+      if (!best) continue;
       best.started = true;
+      const refereeIds = referees.filter(id => !(best.teams || []).includes(id));
       (best.teams || []).forEach(id => busyTeams.add(id));
-      running.push({ ...best, end: time + best.duration });
+      refereeIds.forEach(id => busyTeams.add(id));
+      running.push({ ...best, court, refereeIds, end: time + best.duration });
     }
     if (running.length === 0) break;
     time = Math.min(...running.map(t => t.end));
     running.filter(t => t.end <= time + 1e-9).forEach(t => {
       done.add(t.task);
       (t.teams || []).forEach(id => busyTeams.delete(id));
+      t.refereeIds.forEach(id => busyTeams.delete(id));
+      lastTeams[t.court] = t.teams || [];
     });
     running = running.filter(t => t.end > time + 1e-9);
   }
@@ -1172,6 +1184,7 @@ export default function App() {
   const [simAutoTime, setSimAutoTime] = useState('08:50'); // 自動の場合の基準時間（現在の時刻）
   // シミュレーションで、1ゲームの時間を実績からの計算値に置き換えている場合の値（nullはマスタの設定値を使う）
   const [simCalculatedGame, setSimCalculatedGame] = useState(null); // { minutes, matchCount, gameCount }
+  const [simLeagueRefereeFixed, setSimLeagueRefereeFixed] = useState(false); // シミュレーション：予選の審判を直前の試合の2組に固定して計算する
   const [simCourtMode, setSimCourtMode] = useState('shared'); // シミュレーションのコートの使い方：'shared'（共用）／'fixed'（クラス別メインコートに固定）
 
   const [lastCourtReferees, setLastCourtReferees] = useState({});
@@ -7248,7 +7261,7 @@ export default function App() {
     // 予選が残っている間は決勝トーナメントの組み合わせが確定しないため、予選→決勝トーナメントの順に直列で進むものとして
     // 見積もる（安全側＝長めの試算になる）
     const estimateMinutes = (list, courtCount) => {
-      const league = Math.ceil(runCourtSchedule(list.flatMap(s => s.leagueTasks), courtCount) - 1e-9);
+      const league = Math.ceil(runCourtSchedule(list.flatMap(s => s.leagueTasks), courtCount, { refereeChain: simLeagueRefereeFixed }) - 1e-9);
       const tournamentTasks = buildTournamentTasks(list.map(s => s.tournamentBracket));
       const tournament = Math.ceil(runCourtSchedule(tournamentTasks, courtCount) - 1e-9);
       // 勝ち上がり待ちで時間が延びているか（全部のコートが埋まり続ける場合より、1試合分以上長い）
@@ -9470,6 +9483,18 @@ export default function App() {
                           <option value="fixed">コート固定（クラス別メインコートのみ使う）</option>
                         </select>
                      </div>
+                     <label
+                       className="flex items-center gap-2 bg-emerald-50 border border-emerald-300 px-4 py-2 rounded-xl shadow-sm cursor-pointer"
+                       title="予選は、同じコートで直前に試合をした2組が次の試合の審判を務め、その間は試合に出られないものとして計算します"
+                     >
+                        <input
+                          type="checkbox"
+                          className="w-4 h-4 accent-[#2c5f4e]"
+                          checked={simLeagueRefereeFixed}
+                          onChange={e => setSimLeagueRefereeFixed(e.target.checked)}
+                        />
+                        <span className="text-sm font-bold text-emerald-900">リーグ戦の審判固定</span>
+                     </label>
                      <div className="flex items-center gap-3 bg-amber-50 border border-amber-300 px-4 py-2 rounded-xl shadow-sm">
                         <span className="text-sm font-bold text-amber-900">基準時間:</span>
                         <select

@@ -731,12 +731,15 @@ const ENTRY_DEADLINE_PASSED_MESSAGE = (config) => `申込締切（${formatPeriod
 // tasks: [{ duration: 所要時間（分）, needs: [先に終わる必要がある試合], teams: [出場する組のID], depth: 勝ち上がりで後に続く回戦数 }]
 // コートが空くたびに、始められる試合（前の試合が終わり、出場する組が試合中でないもの）を入れる。
 // 後に長く続く試合と、残りの試合が多い組の試合を優先する。
-// options.refereeChain：予選の審判を「同じコートで直前に試合をした2組」に固定する。その2組は、次の試合の間は審判のため
-// 試合に出られない。次の試合には、その2組が出ない試合を優先して入れる（出る場合や、他のコートで試合中の場合は、
-// 代わりの組が審判をするものとして、その組は数えない）。そのコートで最初の試合の審判は、空いている組が務めるものとして数えない
+// options.referees：審判を務められる組 [{ id, cls }]。渡すと、各試合に審判を2組つけ、その試合の間は試合に出られないものとする。
+//   審判は、空いている組のうち、同じクラス→他のクラスの順、その中では残りの試合が無い組を優先して選ぶ（空いている組が
+//   いなければ、本部スタッフが務めるものとして数えない）
+// options.refereeChain：予選の審判を「同じコートで直前に試合をした2組」に固定する。次の試合には、その2組が出ない試合を
+//   優先して入れる（その2組が試合に出る場合や、他のコートで試合中の場合は、代わりの組を上の選び方で選ぶ）
 function runCourtSchedule(tasks, courtCount, options = {}) {
   if (courtCount < 1) return 0;
   const refereeChain = !!options.refereeChain;
+  const refereePool = options.referees || null;
   const state = tasks.map(task => ({ ...task, task, started: false }));
   const done = new Set();
   const busyTeams = new Set();
@@ -762,8 +765,15 @@ function runCourtSchedule(tasks, courtCount, options = {}) {
       });
       if (!best) continue;
       best.started = true;
-      const refereeIds = referees.filter(id => !(best.teams || []).includes(id));
-      (best.teams || []).forEach(id => busyTeams.add(id));
+      const playing = best.teams || [];
+      playing.forEach(id => busyTeams.add(id));
+      const refereeIds = referees.filter(id => !playing.includes(id));
+      if (refereePool) {
+        const free = refereePool
+          .filter(r => !busyTeams.has(r.id) && !refereeIds.includes(r.id))
+          .sort((a, b) => (a.cls !== best.cls) - (b.cls !== best.cls) || ((load.get(a.id) || 0) > 0) - ((load.get(b.id) || 0) > 0) || a.id.localeCompare(b.id));
+        while (refereeIds.length < 2 && free.length > 0) refereeIds.push(free.shift().id);
+      }
       refereeIds.forEach(id => busyTeams.add(id));
       running.push({ ...best, court, refereeIds, end: time + best.duration });
     }
@@ -783,9 +793,11 @@ function runCourtSchedule(tasks, courtCount, options = {}) {
 // 勝ち抜き戦の残りの試合を作る。次の回戦の試合は、その組み合わせを決める2試合が終わるまで始められない。
 // list: [{ teamCount: 出場組数, completed: 終わった試合数（3位決定戦を除く）, thirdPlacePending: 未実施の3位決定戦があるか,
 //          duration: 1試合の所要時間（分） }]
-function buildTournamentTasks(list) {
+// options.partnerReferees：1回戦の審判は、2試合ずつ組になった相方の1回戦の2組が務めるため、相方どうしは同時に試合できない
+// （2回戦以降の審判は、もう試合の無い敗退した組が務めるため、試合の進み方には影響しない）
+function buildTournamentTasks(list, options = {}) {
   const tasks = [];
-  list.forEach(({ teamCount, completed, thirdPlacePending, duration }) => {
+  list.forEach(({ teamCount, completed, thirdPlacePending, duration }, classIndex) => {
     if (teamCount < 2) return;
     let size = 2;
     while (size < teamCount) size *= 2;
@@ -802,6 +814,13 @@ function buildTournamentTasks(list) {
         const next = level === 1 ? i % levels[1].length : Math.floor(i / 2);
         levels[level][next].needs.push(match);
       });
+    }
+    if (options.partnerReferees) {
+      for (let i = 0; i + 1 < levels[0].length; i += 2) {
+        const pairKey = `1回戦-${classIndex}-${i}`;
+        levels[0][i].teams = [pairKey];
+        levels[0][i + 1].teams = [pairKey];
+      }
     }
     const classTasks = levels.flat();
     if (thirdPlacePending && levelCount >= 2) classTasks.push({ duration, needs: [...levels[levelCount - 2]], depth: 1 });
@@ -7235,16 +7254,20 @@ export default function App() {
       // 1試合の時間は「1ゲームの時間 × 試合ルールのゲーム数」。対戦カードがあれば、カードに保存されたルールを使う
       const gameMinutes = simGameMinutes;
       const leagueTasks = leagueMatches.filter(m => m.status !== 'completed').map(m => ({
+        cls,
         duration: gameMinutes * getExpectedGameCount(m.matchRule || getMatchRule(cls, 'league')),
         teams: [m.team1Id, m.team2Id].filter(id => id != null).map(String)
       }));
+      // 予選の審判を務められる組（棄権した組は除く）
+      const withdrawnIds = getWithdrawnIds();
+      const refereePool = entries.filter(e => e.cls === cls && !withdrawnIds.has(String(e.id))).map(e => ({ id: String(e.id), cls }));
       const pendingTournamentMatch = matches.find(m => m.cls === cls && m.matchType === 'tournament' && m.status !== 'completed');
       const tournamentRule = (pendingTournamentMatch && pendingTournamentMatch.matchRule) || getMatchRule(cls, 'tournament');
       const tournamentBracket = { ...tournament.bracket, duration: gameMinutes * getExpectedGameCount(tournamentRule) };
 
       return {
         cls, count, leagueTotal, leagueRemaining, tournamentTotal, tournamentRemaining,
-        leagueTasks, tournamentBracket,
+        leagueTasks, tournamentBracket, refereePool,
         completedMatches,
         remainingMatches: leagueRemaining + tournamentRemaining,
         totalMatches: leagueTotal + tournamentTotal
@@ -7260,9 +7283,13 @@ export default function App() {
     // ・決勝トーナメントは勝ち上がり式のため、コートが空いていても、前の試合の勝者が決まるまで次の試合を始められない
     // 予選が残っている間は決勝トーナメントの組み合わせが確定しないため、予選→決勝トーナメントの順に直列で進むものとして
     // 見積もる（安全側＝長めの試算になる）
+    // ・審判をしている組は、その試合の間は試合に出られない（「リーグ戦の審判固定」では、予選の審判を直前の試合の2組にする）
     const estimateMinutes = (list, courtCount) => {
-      const league = Math.ceil(runCourtSchedule(list.flatMap(s => s.leagueTasks), courtCount, { refereeChain: simLeagueRefereeFixed }) - 1e-9);
-      const tournamentTasks = buildTournamentTasks(list.map(s => s.tournamentBracket));
+      const league = Math.ceil(runCourtSchedule(list.flatMap(s => s.leagueTasks), courtCount, {
+        referees: list.flatMap(s => s.refereePool),
+        refereeChain: simLeagueRefereeFixed
+      }) - 1e-9);
+      const tournamentTasks = buildTournamentTasks(list.map(s => s.tournamentBracket), { partnerReferees: true });
       const tournament = Math.ceil(runCourtSchedule(tournamentTasks, courtCount) - 1e-9);
       // 勝ち上がり待ちで時間が延びているか（全部のコートが埋まり続ける場合より、1試合分以上長い）
       const work = tournamentTasks.reduce((acc, t) => acc + t.duration, 0);
@@ -9485,7 +9512,7 @@ export default function App() {
                      </div>
                      <label
                        className="flex items-center gap-2 bg-emerald-50 border border-emerald-300 px-4 py-2 rounded-xl shadow-sm cursor-pointer"
-                       title="予選は、同じコートで直前に試合をした2組が次の試合の審判を務め、その間は試合に出られないものとして計算します"
+                       title="予選の審判を、同じコートで直前に試合をした2組にして計算します（チェックしない場合は、空いている組が審判を務めます。どちらも、審判をしている組はその間は試合に出られないものとして計算します）"
                      >
                         <input
                           type="checkbox"

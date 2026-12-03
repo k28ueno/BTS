@@ -3808,7 +3808,17 @@ export default function App() {
       const displacedIds = [];
       const displacedCompleted = [];
       let updatedTargetMatch = null;
+      // 別のコートへ移す場合、移動元のコートには、この試合を置いたときに押し出した試合済の試合を戻す。
+      // 戻さないと移動元のコートが空きになり、直前の試合の勝者・敗者が次の審判になる流れが切れてしまう（コート解除と同じ扱い）
+      const sourceCourt = isMovingBetweenCourts ? targetMatch.courtNumber : null;
+      const restoreCandidate = sourceCourt !== null && displacedCourtMatch[sourceCourt]
+        ? matches.find(m => m.id === displacedCourtMatch[sourceCourt])
+        : null;
+      const restoredId = restoreCandidate && restoreCandidate.courtNumber === null && restoreCandidate.status === 'completed' &&
+        !matches.some(m => m.id !== matchId && Number(m.courtNumber) === Number(sourceCourt) && m.status !== 'completed')
+        ? restoreCandidate.id : null;
       const updated = matches.map(m => {
+        if (m.id === restoredId) return { ...m, courtNumber: sourceCourt };
         if (Number(m.courtNumber) === Number(courtNum) && m.id !== matchId) {
           // 完了済みの試合がそのコートに残ったままだと、「そのコートの最新完了試合」の判定が
           // 試合順（matchOrder）頼みになり、実際の完了順と食い違って古い審判予定が復活してしまう。
@@ -3877,7 +3887,7 @@ export default function App() {
           const check = await checkCourtAvailable(targetMatch, courtNum, displacedIds);
           if (check.reason) {
             // 画面を、配置する前の状態に戻す（確定審判も、DBにある内容・押し出す前の内容に戻す）
-            const restored = matches.filter(m => m.id === matchId || displacedIds.includes(m.id) || displacedCompleted.includes(m.id));
+            const restored = matches.filter(m => m.id === matchId || m.id === restoredId || displacedIds.includes(m.id) || displacedCompleted.includes(m.id));
             setMatches(prev => prev.map(m => restored.find(r => r.id === m.id) || m));
             setLockedReferees(prev => {
               const next = { ...prev };
@@ -3890,6 +3900,14 @@ export default function App() {
             return;
           }
           await saveMove();
+          if (restoredId) {
+            setDisplacedCourtMatch(prev => {
+              if (prev[sourceCourt] !== restoredId) return prev;
+              const next = { ...prev };
+              delete next[sourceCourt];
+              return next;
+            });
+          }
           // 確かめてから書き込むまでの間に、他の端末も同じコートへ置いた場合は、後から気づいた側が待機に戻す
           const { data: after, error: afterError } = await supabase.from('matches').select('id,status').eq('court_number', courtNum);
           if (afterError || !(after || []).some(m => m.id !== matchId && m.status !== 'completed') || !after.some(m => m.id === matchId && m.status === 'calling')) return;
@@ -3921,6 +3939,10 @@ export default function App() {
           }
           for (const id of displacedCompleted) {
             await supabase.from('matches').update({ court_number: null }).eq('id', id);
+          }
+          // 移動元のコートへ戻す（他の端末が既に別のコートへ置いていれば、そのままにする）
+          if (restoredId) {
+            await supabase.from('matches').update({ court_number: sourceCourt }).eq('id', restoredId).is('court_number', null).eq('status', 'completed');
           }
         } catch (err) {
           console.error('コート割当の後片付け処理に失敗しました:', err);

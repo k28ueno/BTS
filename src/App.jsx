@@ -7581,7 +7581,8 @@ export default function App() {
     // 3位決定戦（任意）：準決勝で敗れた2組の対戦。生成されていれば結果を表示する
     const thirdPlaceMatch = matches.find(m => m.id === `T3-${cls}`);
     const thirdPlaceResult = thirdPlaceMatch && thirdPlaceMatch.status === 'completed' ? getMatchResult(thirdPlaceMatch) : null;
-    const uncontestedThirdPlaceId = getUncontestedThirdPlaceId(cls);
+    // 3位決定戦を行わなかった場合の3位（準決勝で敗れた組。2組なら同率3位）。決勝が終わってから表示する
+    const noMatchThirdPlaces = !thirdPlaceMatch && champion ? (getClassFinalResult(cls)?.thirdPlaces || []) : [];
     const renderThirdPlaceSlot = (teamId) => {
       const isWinner = thirdPlaceResult && String(thirdPlaceResult.winnerId) === String(teamId);
       const isLoser = thirdPlaceResult && !isWinner;
@@ -7644,12 +7645,12 @@ export default function App() {
              🥉 3位: {getTeamNameWithClub(thirdPlaceResult.winnerId)}
           </div>
         )}
-        {!thirdPlaceMatch && champion && uncontestedThirdPlaceId != null && (
-          <div className="flex items-center gap-2 bg-orange-50 border border-orange-300 text-orange-800 font-extrabold text-base px-4 py-3 rounded-lg mb-4">
-             🥉 3位: {getTeamNameWithClub(uncontestedThirdPlaceId)}
-             <span className="text-xs font-bold text-orange-700">（準決勝の片方が不戦勝のため、3位決定戦なしで確定）</span>
+        {noMatchThirdPlaces.map(team => (
+          <div key={`third-${team.id}`} className="flex items-center gap-2 bg-orange-50 border border-orange-300 text-orange-800 font-extrabold text-base px-4 py-3 rounded-lg mb-4">
+             🥉 3位: {getTeamNameWithClub(team.id)}
+             <span className="text-xs font-bold text-orange-700">{noMatchThirdPlaces.length > 1 ? '（3位決定戦なしの同率3位）' : '（準決勝の片方が不戦勝のため、3位決定戦なしで確定）'}</span>
           </div>
-        )}
+        ))}
         <div className="flex items-start p-4 min-w-max">
           {rounds.map((slots, rIdx) => (
             <React.Fragment key={`round-frag-${rIdx}`}>

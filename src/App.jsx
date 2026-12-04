@@ -1191,6 +1191,7 @@ export default function App() {
   // 表示順が変動しないようにする（画面を離れて再度開いた時にだけ並び順を更新する）
   const [receptionSortSnapshot, setReceptionSortSnapshot] = useState({});
   const [scoreModal, setScoreModal] = useState(null);
+  const [paperScoreMode, setPaperScoreMode] = useState(false); // ドロー編成（予選リーグ）：紙の記録からスコアを入力する表を表示する
   const [printMatchId, setPrintMatchId] = useState(null); // スコアシート印刷対象の試合ID
   const [certPrintMode, setCertPrintMode] = useState(null); // 表彰状の印刷中の種類：'all'（全体）／'base'（クラス名・入賞名・選手名・所属名を抜いたベース）／'overlay'（抜いた項目だけ）。nullは印刷していない
   const [printBlankSheetCount, setPrintBlankSheetCount] = useState(null); // 白紙スコアシートの印刷トリガー（1件固定）。nullは非表示
@@ -6164,7 +6165,9 @@ export default function App() {
   // 「スコア解除」ボタン処理（ステータスを in_progress に戻す）
   // スコア入力ダイアログを開く。既存のgameScoresがあればそれを初期値にし、無ければ
   // 第1ゲーム分だけ空欄の入力行を用意する
-  const openScoreModal = (match) => {
+  // options.rowTeamId：スコア入力表で押したマスの行の組（その組を左に表示する）
+  // options.offCourt：コートを使わずに、紙の記録から入力する（未実施・コート外の予選の試合）
+  const openScoreModal = (match, options = {}) => {
     // 決勝トーナメントが始まっているクラスの、終了した予選の結果は修正できない
     const startedMatch = match.matchType === 'league' && match.status === 'completed' ? getStartedTournamentMatch(match.cls) : null;
     if (startedMatch) {
@@ -6174,7 +6177,32 @@ export default function App() {
     const initialGameScores = Array.isArray(match.gameScores) && match.gameScores.length > 0
       ? match.gameScores.map(g => ({ team1: g && g.team1 != null ? g.team1 : '', team2: g && g.team2 != null ? g.team2 : '' }))
       : [{ team1: '', team2: '' }];
-    setScoreModal({ match, gameScores: initialGameScores });
+    setScoreModal({ match, gameScores: initialGameScores, ...options });
+  };
+
+  // スコア入力表のマスを押したとき：未実施・コート外の予選の試合は、紙の記録からの入力として開く。
+  // 未受付の組がいる場合は、確認してから開く。終了した試合は、スコア修正として開く
+  const openPaperScoreModal = (match, rowTeamId) => {
+    if (!ensureAdminLoggedIn()) return;
+    const offCourt = match.matchType === 'league' && match.status === 'waiting' && match.courtNumber == null;
+    if (!offCourt && match.status !== 'completed') return;
+    const open = () => openScoreModal(match, { rowTeamId, offCourt });
+    const unchecked = offCourt
+      ? [match.team1Id, match.team2Id].map(id => entries.find(e => String(e.id) === String(id))).filter(e => e && !e.checkedIn)
+      : [];
+    if (unchecked.length > 0) {
+      setDialog({
+        title: "未受付の組がいます",
+        message: `${unchecked.map(e => getTeamNameWithClub(e.id)).join('、')} は、まだ受付が済んでいません。このまま試合結果を入力しますか？`,
+        confirmText: "入力する",
+        confirmBg: "bg-orange-500 hover:bg-orange-600",
+        closeText: "キャンセル",
+        onConfirm: () => { setDialog(null); open(); },
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
+    open();
   };
 
   const getTournamentChangePlan = (targetMatch, nextResult) => planTournamentResultChange({
@@ -6635,6 +6663,29 @@ export default function App() {
       return;
     }
 
+    // 紙の記録からの入力（コートを使わない入力）は、他の端末でコートへ配置されていないかを、保存の直前に確かめる
+    if (scoreModal && scoreModal.match.id === matchId && scoreModal.offCourt) {
+      let placed = targetMatch.status !== 'waiting' || targetMatch.courtNumber != null;
+      if (!placed && isSupabaseConfigured) {
+        const { data, error } = await supabase.from('matches').select('status, court_number').eq('id', matchId).maybeSingle();
+        if (error) {
+          showResultSaveFailed();
+          return;
+        }
+        if (!data) {
+          showMatchGone(targetMatch, true);
+          return;
+        }
+        placed = data.status !== 'waiting' || data.court_number != null;
+      }
+      if (placed) {
+        setScoreModal(null);
+        setDialog({ title: "入力できません", message: "この試合は、他の端末でコートに配置されたか、結果が入力されたため、ここからは入力できません。最新の状態を読み込みました。", onClose: () => setDialog(null) });
+        fetchMatches();
+        return;
+      }
+    }
+
     // 終了した予選の修正は、決勝トーナメントの試合が1つでも始まっていれば禁止する（組み合わせと食い違うため）
     const isLeagueCorrection = targetMatch.matchType === 'league' && targetMatch.status === 'completed';
     const startedMatch = isLeagueCorrection ? getStartedTournamentMatch(targetMatch.cls) : null;
@@ -6768,12 +6819,15 @@ export default function App() {
     setScoreModal(null);
 
     const changeNote = needsInit ? `【${targetMatch.cls}】の${leagueImpact.texts.join('、')}も初期化しました。` : getTournamentChangeNote(tournamentChange);
+    // スコア入力表から行の組を左にして入力した場合は、入力した向き（行の組の点数が先）で表示する
+    const isRowSwapped = !!scoreModal && scoreModal.match.id === matchId && scoreModal.rowTeamId != null && String(scoreModal.rowTeamId) === String(targetMatch.team2Id);
+    const displayMatch = isRowSwapped ? { ...resultMatch, gameScores: cleanedGameScores.map(g => ({ team1: g.team2, team2: g.team1 })) } : resultMatch;
     setDialog({
       title: "スコア保存完了",
       message: (
         <div className="text-left space-y-3">
            <div className="bg-emerald-50 text-emerald-800 p-3 rounded-lg font-bold text-sm flex items-center gap-2">
-              <IconCheckCircle /> 試合結果を保存しました（{getScoreDisplayText(resultMatch)}）
+              <IconCheckCircle /> 試合結果を保存しました（{getScoreDisplayText(displayMatch)}）
            </div>
            {changeNote && <p className="text-sm text-gray-700">{changeNote}</p>}
         </div>
@@ -9169,6 +9223,12 @@ export default function App() {
                      >
                         🖨️ リーグ戦表(勝敗付)
                      </button>
+                     <button
+                       onClick={() => setPaperScoreMode(v => !v)}
+                       className={`px-4 py-2 rounded font-bold shadow-sm border ${paperScoreMode ? 'bg-[#2c5f4e] border-[#2c5f4e] text-white' : 'bg-white border-gray-300 hover:bg-gray-50 text-gray-700'}`}
+                     >
+                        ✏️ スコア入力表
+                     </button>
                      {isLeagueComplete(drawClass) && (
                         <span className="text-xs text-gray-500 font-bold">※ 予選リーグは終了済みのため、誤操作防止のためボタンを無効化しています</span>
                      )}
@@ -9217,6 +9277,101 @@ export default function App() {
                 <div className="mb-4 bg-indigo-50 border border-indigo-300 text-indigo-900 px-4 py-2.5 rounded-lg text-sm font-bold flex items-center justify-between gap-3">
                    <span>「{tapMoveSelection.label}」を選択中 — 配置先をタップしてください</span>
                    <button onClick={() => setTapMoveSelection(null)} className="text-xs bg-white border border-indigo-300 px-2 py-1 rounded shadow-xs">キャンセル</button>
+                </div>
+              )}
+              {drawType === 'league' && paperScoreMode && (
+                <div className="mb-6 bg-white border border-[#2c5f4e] rounded-lg p-4">
+                   <div className="font-bold text-[#2c5f4e] mb-1">スコア入力表（紙の記録の入力用）：{drawClass}</div>
+                   <p className="text-xs text-gray-600 mb-3">マスを押すと、その試合のスコアを入力できます（押したマスの行の組が左に表示されます）。コートを使わずに「完了」として記録します。コートに配置中の試合は、コート画面から入力してください。</p>
+                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                     {['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].map(group => {
+                       const groupEntries = entries.filter(e => e.cls === drawClass && e.group === group);
+                       if (groupEntries.length === 0) return null;
+                       const groupMatches = matches.filter(m => m.cls === drawClass && m.matchType === 'league' && m.group === group);
+                       return (
+                         <div key={`paper-${group}`} className="overflow-x-auto">
+                            <div className="font-bold text-sm mb-1.5 border-l-4 border-[#2c5f4e] pl-2">グループ {group}</div>
+                            <table className="min-w-full w-max text-sm text-center border-collapse whitespace-nowrap">
+                               <thead>
+                                  <tr className="text-gray-500">
+                                     <th className="border p-2 bg-gray-50 text-left min-w-[110px]">ペア (所属)</th>
+                                     {groupEntries.map((e2, i) => (
+                                        <th key={`paper-th-${i}`} className="border p-2 bg-gray-50">
+                                           <div>{i + 1}</div>
+                                           <div className="text-xs font-bold text-gray-600 truncate max-w-[56px] mx-auto">{e2.p1LastName || e2.p1Name}</div>
+                                           <div className="text-xs font-bold text-gray-600 truncate max-w-[56px] mx-auto">{e2.p2LastName || e2.p2Name}</div>
+                                        </th>
+                                     ))}
+                                     <th className="border p-2 bg-blue-50">勝敗</th>
+                                  </tr>
+                               </thead>
+                               <tbody>
+                                  {groupEntries.map((ent, i) => {
+                                     let wins = 0;
+                                     let losses = 0;
+                                     return (
+                                       <tr key={ent.id}>
+                                          <td className="border p-2 text-left font-bold max-w-[130px]">
+                                             <div className="truncate"><span className="text-gray-400 text-xs mr-1">{i + 1}</span>{ent.p1Name}・{ent.p2Name}</div>
+                                             <div className="text-xs font-normal truncate">
+                                                {ent.club && <span className="text-gray-500">({ent.club})</span>}
+                                                {!ent.checkedIn && <span className="ml-1 text-[10px] font-bold bg-gray-200 text-gray-600 px-1 rounded">未受付</span>}
+                                             </div>
+                                          </td>
+                                          {groupEntries.map((opp, j) => {
+                                             if (i === j) return <td key={`paper-td-${j}`} className="border p-2 bg-gray-100 font-bold">-</td>;
+                                             const match = groupMatches.find(m => (String(m.team1Id) === String(ent.id) && String(m.team2Id) === String(opp.id)) || (String(m.team1Id) === String(opp.id) && String(m.team2Id) === String(ent.id)));
+                                             if (!match) return <td key={`paper-td-${j}`} className="border p-2 text-gray-300">-</td>;
+                                             const matchNoLabel = typeof match.matchNo === 'number' ? `第${match.matchNo}試合` : '試合';
+                                             if (match.status === 'completed') {
+                                               const result = getMatchResult(match);
+                                               if (result) {
+                                                 if (String(result.winnerId) === String(ent.id)) wins++; else losses++;
+                                               }
+                                               return (
+                                                 <td key={`paper-td-${j}`} className="border p-1">
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => openPaperScoreModal(match, ent.id)}
+                                                      title={`${matchNoLabel}：スコアを修正する`}
+                                                      className="w-full px-2 py-1.5 rounded text-sm font-bold text-gray-800 hover:bg-gray-100"
+                                                    >
+                                                       {getGameWinLossText(match, ent.id)}
+                                                    </button>
+                                                 </td>
+                                               );
+                                             }
+                                             if (match.status === 'waiting' && match.courtNumber == null) {
+                                               return (
+                                                 <td key={`paper-td-${j}`} className="border p-1">
+                                                    <button
+                                                      type="button"
+                                                      onClick={() => openPaperScoreModal(match, ent.id)}
+                                                      title={`${matchNoLabel}：スコアを入力する`}
+                                                      className="w-full px-2 py-1.5 rounded border border-emerald-400 bg-emerald-50 hover:bg-emerald-100 text-xs font-bold text-emerald-900"
+                                                    >
+                                                       {matchNoLabel}
+                                                    </button>
+                                                 </td>
+                                               );
+                                             }
+                                             return (
+                                               <td key={`paper-td-${j}`} className="border p-2 text-xs text-gray-400" title="コートに配置中の試合は、コート画面から入力してください">
+                                                  <div className="font-bold">{matchNoLabel}</div>
+                                                  <div>{match.courtNumber != null ? `第${match.courtNumber}コート` : 'コート配置中'}</div>
+                                               </td>
+                                             );
+                                          })}
+                                          <td className="border p-2 font-bold text-blue-700">{wins}勝{losses}敗</td>
+                                       </tr>
+                                     );
+                                  })}
+                               </tbody>
+                            </table>
+                         </div>
+                       );
+                     })}
+                   </div>
                 </div>
               )}
               {drawType === 'league' ? (
@@ -10690,6 +10845,7 @@ export default function App() {
                       ['管理者パスワードを変更したい', 'マスタ設定の「管理者パスワードの変更」で、現在のパスワードと新しいパスワード（8文字以上）を入力して変更できます。変更後のパスワードは暗号化（ソルト付きハッシュ）して保存されます。初回のみ、Supabaseで「ALTER TABLE settings ADD COLUMN IF NOT EXISTS admin_password_hash text;」を実行する必要があります（未実行の場合は、変更時に手順が表示されます）。変更するまでは初期パスワードでログインできます。変更したパスワードは、テストDBに切り替えている間も同じものを使います。'],
                       ['管理者パスワードを忘れた', '現在のパスワードがわからないと画面からは変更できません。Supabaseの SQL Editor で「UPDATE settings SET admin_password_hash = NULL WHERE id = 1;」を実行すると、初期パスワードでログインできるようになります。ログイン後、すぐにマスタ設定の「管理者パスワードの変更」で新しいパスワードを設定してください。'],
                       ['管理者ログインができない（既に他の端末でログイン中）', '同時にログインできるのは2台までです。使い終わったら必ず「ログアウト」してください。3台目は、先にどれかをログアウトするまでログインできません（画面を閉じた端末は、約1分で自動的に枠が空きます）。一定時間操作がない場合は自動的にログオフされます（既定10分、マスタ設定の「管理者ログイン設定」で変更でき、「ログオフしない」を選ぶと自動ログオフを行いません）。2台目のログインを初めて使うときは、Supabaseで表示されるSQL（admin_sessionテーブルに2台目の枠を追加するもの）を一度だけ実行する必要があります。'],
+                      ['別会場の予選など、紙に記録したスコアを入力したい', 'ドロー編成の「予選リーグ」で、クラスを選んで「✏️ スコア入力表」を押すと、グループごとの対戦表が表示されます。マス（第N試合）を押すと、コートを使わずにその試合のスコアを入力できます。押したマスの行の組が左に表示されるので、紙のリーグ戦表と同じ向きで入力してください。入力した試合は「完了」になり、順位・リーグ戦表(勝敗付)・決勝トーナメントの自動配置に反映されます（試合受付の時刻が無いため、1ゲームの平均時間の計算には含まれません）。結果が入ったマスを押すと修正できます。未受付の組がいる試合は、確認のうえで入力できます。コートに配置中の試合は、この表からは入力できません。'],
                       ['来場しない組（未受付のまま）を棄権にしたい', '未受付の組を含む試合は、コートへ配置できません。コート進行・スコア画面の下の「優先対戦リスト」で、その試合のカードに表示される「〇〇を棄権にする」を押すと、コートへ置かずに、確認のうえで棄権（相手の不戦勝）として記録できます。受付が済んだ組は、これまでどおり、コートへ置いてスコア入力画面の「棄権」から処理します。誤って棄権にした場合は、試合結果明細の「スコア修正」から取り消せます。'],
                       ['一方の組が欠場・棄権した', 'コート進行画面のスコア入力から「棄権」を選択すると、出場した側の不戦勝として記録されます（得失点差には反映されません）。誤操作の場合は「スコア解除」で取り消せます。'],
                       ['試合結果を新聞社等に提出したい', '「結果PDF」画面で各クラスの優勝・準優勝・3位（実施した場合）をまとめて表示し、ブラウザの印刷機能からPDF保存できます。'],
@@ -10816,6 +10972,13 @@ export default function App() {
           setScoreModal({ ...scoreModal, gameScores: next });
         };
         const hasExistingScore = m.status === 'completed' || (Array.isArray(m.gameScores) && m.gameScores.length > 0) || m.forfeitWinnerId;
+        // 左右の組。スコア入力表から開いた場合は、押したマスの行の組を左にする（紙のリーグ戦表と同じ向き）
+        const sides = scoreModal.rowTeamId != null && String(scoreModal.rowTeamId) === String(m.team2Id) ? ['team2', 'team1'] : ['team1', 'team2'];
+        const teamIdOf = (side) => (side === 'team1' ? m.team1Id : m.team2Id);
+        const sideColors = [
+          { name: 'text-blue-900', box: 'bg-blue-50', input: 'border-blue-400 focus:ring-blue-500' },
+          { name: 'text-red-900', box: 'bg-red-50', input: 'border-red-400 focus:ring-red-500' }
+        ];
 
         return (
         <div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-[100] animate-fade-in">
@@ -10825,6 +10988,9 @@ export default function App() {
                 <p className="text-center mb-1"><span className="inline-block bg-[#2c5f4e] text-white text-xs font-extrabold px-2.5 py-0.5 rounded-full">第{m.matchNo}試合</span></p>
               )}
               <p className="text-xs text-gray-500 text-center mb-1">({m.cls}) {m.matchType === 'tournament' ? m.group : `グループ${m.group}`}</p>
+              {scoreModal.offCourt && (
+                <p className="text-center mb-1"><span className="inline-block bg-amber-100 text-amber-800 border border-amber-300 text-xs font-bold px-2.5 py-0.5 rounded-full">紙の記録から入力（コートを使わない）</span></p>
+              )}
               <p className="text-[11px] text-gray-400 text-center mb-4 whitespace-pre-line">{getParticipantAnnouncement(matchRule)}</p>
 
               {m.forfeitWinnerId && (
@@ -10834,12 +11000,13 @@ export default function App() {
               )}
 
               <div className="grid grid-cols-2 gap-4 mb-2">
-                 <div className="font-bold text-sm text-blue-900 truncate text-center">{getTeamNameWithClub(m.team1Id)}</div>
-                 <div className="font-bold text-sm text-red-900 truncate text-center">{getTeamNameWithClub(m.team2Id)}</div>
+                 {sides.map((side, k) => (
+                   <div key={side} className={`font-bold text-sm ${sideColors[k].name} truncate text-center`}>{getTeamNameWithClub(teamIdOf(side))}</div>
+                 ))}
               </div>
 
               {gamesToWin > 1 && (
-                <p className="text-center text-xs font-bold text-gray-500 mb-2">ゲーム獲得数：{gameWins.team1} - {gameWins.team2}</p>
+                <p className="text-center text-xs font-bold text-gray-500 mb-2">ゲーム獲得数：{gameWins[sides[0]]} - {gameWins[sides[1]]}</p>
               )}
 
               <div className="space-y-3 mb-6">
@@ -10855,30 +11022,20 @@ export default function App() {
                         </div>
                       )}
                       <div className="grid grid-cols-2 gap-4 items-center">
-                         <div className="text-center p-2 bg-blue-50 rounded border">
-                            <input
-                              type="number"
-                              min="0"
-                              max={gameRule.maxPoints}
-                              step="1"
-                              className="w-20 p-2 text-center text-2xl font-extrabold border-2 border-blue-400 rounded focus:ring-2 focus:ring-blue-500 outline-none"
-                              value={g.team1}
-                              onChange={e => updateGameScore(idx, 'team1', e.target.value)}
-                              onFocus={e => e.target.select()}
-                            />
-                         </div>
-                         <div className="text-center p-2 bg-red-50 rounded border">
-                            <input
-                              type="number"
-                              min="0"
-                              max={gameRule.maxPoints}
-                              step="1"
-                              className="w-20 p-2 text-center text-2xl font-extrabold border-2 border-red-400 rounded focus:ring-2 focus:ring-red-500 outline-none"
-                              value={g.team2}
-                              onChange={e => updateGameScore(idx, 'team2', e.target.value)}
-                              onFocus={e => e.target.select()}
-                            />
-                         </div>
+                         {sides.map((side, k) => (
+                           <div key={side} className={`text-center p-2 ${sideColors[k].box} rounded border`}>
+                              <input
+                                type="number"
+                                min="0"
+                                max={gameRule.maxPoints}
+                                step="1"
+                                className={`w-20 p-2 text-center text-2xl font-extrabold border-2 ${sideColors[k].input} rounded focus:ring-2 outline-none`}
+                                value={g[side]}
+                                onChange={e => updateGameScore(idx, side, e.target.value)}
+                                onFocus={e => e.target.select()}
+                              />
+                           </div>
+                         ))}
                       </div>
                     </div>
                   );
@@ -10905,20 +11062,16 @@ export default function App() {
               <div className="border-t mt-4 pt-3">
                  <p className="text-[11px] text-gray-500 mb-2">出場チームが棄権した場合は、スコアを入力せずこちらから処理してください（相手の不戦勝として記録され、順位表・トーナメントの勝ち上がりに反映されます）。</p>
                  <div className="flex gap-2">
-                    <button
-                      type="button"
-                      onClick={() => confirmForfeitMatch(m, m.team1Id)}
-                      className="flex-1 text-xs font-bold px-2 py-2 rounded border border-orange-300 bg-orange-50 text-orange-700 hover:bg-orange-100"
-                    >
-                       {getTeamNameWithClub(m.team1Id)} が棄権
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => confirmForfeitMatch(m, m.team2Id)}
-                      className="flex-1 text-xs font-bold px-2 py-2 rounded border border-orange-300 bg-orange-50 text-orange-700 hover:bg-orange-100"
-                    >
-                       {getTeamNameWithClub(m.team2Id)} が棄権
-                    </button>
+                    {sides.map(side => (
+                      <button
+                        key={side}
+                        type="button"
+                        onClick={() => confirmForfeitMatch(m, teamIdOf(side))}
+                        className="flex-1 text-xs font-bold px-2 py-2 rounded border border-orange-300 bg-orange-50 text-orange-700 hover:bg-orange-100"
+                      >
+                         {getTeamNameWithClub(teamIdOf(side))} が棄権
+                      </button>
+                    ))}
                  </div>
               </div>
            </div>

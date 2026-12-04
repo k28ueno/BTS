@@ -7723,9 +7723,28 @@ export default function App() {
     const subSize = Math.max(9, Math.round(nameSize * 0.62));
     const GAP = '7mm';
 
-    const renderBox = (ent, scoreLabel, isLoser) => (
+    // その回戦で実際の試合が無い枠（組が来ない枠や、相手がいない不戦勝の枠）は破線にする。
+    // 枠の下（1回戦の列の側）に組が1組でも置かれているかを、置かれた組の位置から調べる
+    const placedPositions = entries.filter(e => e.cls === cls && e.tournamentPosition != null).map(e => Number(e.tournamentPosition));
+    const leafRange = (slot) => {
+      const lv = slot < 100 ? 0 : Math.floor(slot / 100);
+      const idx = slot < 100 ? slot : slot % 100;
+      const size = Math.pow(2, lv);
+      return [(idx - 1) * size + 1, idx * size];
+    };
+    const subtreeHasTeam = (slot) => {
+      const [from, to] = leafRange(slot);
+      return placedPositions.some(p => { const [pf, pt] = leafRange(p); return pf <= to && pt >= from; });
+    };
+    const isNoMatchSlot = (slot) => {
+      if (placedPositions.length === 0) return false; // 組を置く前は、すべて実線のまま
+      const { siblingSlot } = getTournamentSlotInfo(slot);
+      return !subtreeHasTeam(slot) || !subtreeHasTeam(siblingSlot);
+    };
+
+    const renderBox = (ent, scoreLabel, isLoser, dashed = false) => (
       <div
-        style={{ border: '1.5px solid #000', borderRadius: 4, padding: '2px 6px', minHeight: nameSize * 2.2, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, background: '#fff', overflow: 'hidden' }}
+        style={{ border: dashed ? '1.5px dashed #000' : '1.5px solid #000', borderRadius: 4, padding: '2px 6px', minHeight: nameSize * 2.2, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, background: '#fff', overflow: 'hidden' }}
       >
         <div style={{ minWidth: 0, flex: 1, opacity: isLoser ? 0.5 : 1 }}>
           <div style={{ fontSize: nameSize, fontWeight: 800, lineHeight: 1.15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', textDecoration: isLoser ? 'line-through' : 'none' }}>
@@ -7748,7 +7767,7 @@ export default function App() {
         if (result) isLoser = String(result.winnerId) !== String(ent.id);
         scoreLabel = getGameWinLossText(pairMatch, ent.id);
       }
-      return <div key={`ps-${slot}`}>{renderBox(ent, scoreLabel, isLoser)}</div>;
+      return <div key={`ps-${slot}`}>{renderBox(ent, scoreLabel, isLoser, isNoMatchSlot(slot))}</div>;
     };
 
     const colHeader = (text) => (

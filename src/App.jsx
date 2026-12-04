@@ -4084,6 +4084,16 @@ export default function App() {
   const moveEntryToTournamentSlot = async (entryId, position) => {
     if (!entryId) return;
 
+    // 手動で置けるのは1回戦の列の枠だけ。2回戦以降の枠に置くと、その下の1回戦の勝者と枠が重なり、組み合わせが崩れるため
+    if (position != null && position >= 100) {
+      setDialog({
+        title: "配置不可",
+        message: "決勝トーナメントの組は、1回戦の列の枠に置いてください。相手のいない組は、「決勝トーナメント対戦カードを生成」を押すと、不戦勝として自動で次の回戦へ進みます。",
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
+
     // 「予選順位から自動反映」ボタンと同様、予選リーグが全試合終了していない組は
     // 手動のドラッグ／タップでも決勝トーナメントへ配置できないようにする
     const targetEntry = entries.find(ent => ent.id === entryId);
@@ -4169,7 +4179,7 @@ export default function App() {
     await clearEntryTournamentPosition(entryId);
   };
 
-  // トーナメント枠タップ時：空き枠なら選択中の組を配置、配置済みなら選択トグル（次ラウンドへ進出させる際に再選択して使う）
+  // トーナメント枠タップ時：空き枠なら選択中の組を配置、配置済みなら選択トグル（別の枠へ動かす際に使う）
   const handleTournamentSlotTap = (slot, occupant) => async (e) => {
     if (occupant) {
       toggleTapSelect('entry', occupant.id, getTeamNameWithClub(occupant.id))(e);
@@ -7473,7 +7483,8 @@ export default function App() {
       const ent = getEntryAtSlot(slot);
       const isGhost = !liveEnt && !!ent;
       const isSelected = editable && liveEnt && tapMoveSelection && tapMoveSelection.kind === 'entry' && tapMoveSelection.id === liveEnt.id;
-      const isDropTarget = editable && !ent && tapMoveSelection && tapMoveSelection.kind === 'entry';
+      const isFirstRound = slot < 100; // 手動で置けるのは1回戦の列の枠だけ
+      const isDropTarget = editable && isFirstRound && !ent && tapMoveSelection && tapMoveSelection.kind === 'entry';
 
       // この枠の対戦相手（ペア枠）との試合結果が確定していれば、ゲーム勝敗数（例：2-0）を表示する
       const { siblingSlot } = getTournamentSlotInfo(slot);
@@ -7481,6 +7492,8 @@ export default function App() {
       const pairMatch = matches.find(m => m.id === `T-${cls}-${lo}-${hi}`);
       const isDecided = !!(pairMatch && pairMatch.status === 'completed');
       const isLocked = isGhost || isDecided;
+      // 操作できる枠：1回戦の列の枠と、2回戦以降で組がいる枠（その組を選んで1回戦の枠へ動かせる）
+      const isOperable = editable && !isLocked && (isFirstRound || !!liveEnt);
       let scoreLabel = null;
       let isWinner = false;
       let isLoser = false;
@@ -7496,17 +7509,17 @@ export default function App() {
       return (
         <div
           key={`slot-${slot}`}
-          className={`border rounded-lg px-3 py-2.5 text-sm font-bold w-52 h-12 shrink-0 flex items-center gap-2 ${ent ? 'bg-white border-[#2c5f4e] shadow-xs' : 'bg-gray-50 text-gray-300 border-dashed'} ${isLocked ? 'opacity-70' : ''} ${isSelected ? 'ring-2 ring-indigo-500' : ''} ${isDropTarget ? 'bg-indigo-50 border-indigo-400 text-indigo-400' : ''} ${editable && !isLocked ? 'cursor-pointer' : ''}`}
-          onDragOver={editable && !isLocked ? handleDragOver : undefined}
-          onDrop={editable && !isLocked ? (e) => handleTournamentDrop(e, slot) : undefined}
-          onClick={editable && !isLocked ? handleTournamentSlotTap(slot, liveEnt) : undefined}
+          className={`border rounded-lg px-3 py-2.5 text-sm font-bold w-52 h-12 shrink-0 flex items-center gap-2 ${ent ? 'bg-white border-[#2c5f4e] shadow-xs' : 'bg-gray-50 text-gray-300 border-dashed'} ${isLocked ? 'opacity-70' : ''} ${isSelected ? 'ring-2 ring-indigo-500' : ''} ${isDropTarget ? 'bg-indigo-50 border-indigo-400 text-indigo-400' : ''} ${isOperable ? 'cursor-pointer' : ''}`}
+          onDragOver={isOperable && isFirstRound ? handleDragOver : undefined}
+          onDrop={isOperable && isFirstRound ? (e) => handleTournamentDrop(e, slot) : undefined}
+          onClick={isOperable ? handleTournamentSlotTap(slot, liveEnt) : undefined}
         >
           <span
             className={`truncate flex-1 ${isWinner ? 'text-emerald-700' : ''} ${isLoser ? 'text-gray-400 line-through' : ''}`}
             draggable={editable && !!liveEnt && !isDecided}
             onDragStart={editable && liveEnt && !isDecided ? (e) => handleDragStart(e, liveEnt.id) : undefined}
           >
-            {ent ? getTeamNameWithClub(ent.id) : (editable ? 'タップ/ドロップで配置' : '未定')}
+            {ent ? getTeamNameWithClub(ent.id) : (editable && isFirstRound ? 'タップ/ドロップで配置' : '未定')}
           </span>
           {scoreLabel && (
             <span className={`shrink-0 font-mono text-xs px-1.5 py-0.5 rounded ${isWinner ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-500'}`}>

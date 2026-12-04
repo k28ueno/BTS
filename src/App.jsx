@@ -7496,7 +7496,7 @@ export default function App() {
       return (
         <div
           key={`slot-${slot}`}
-          className={`border rounded-lg px-3 py-2.5 text-sm font-bold w-52 min-h-[48px] flex items-center gap-2 ${ent ? 'bg-white border-[#2c5f4e] shadow-xs' : 'bg-gray-50 text-gray-300 border-dashed'} ${isLocked ? 'opacity-70' : ''} ${isSelected ? 'ring-2 ring-indigo-500' : ''} ${isDropTarget ? 'bg-indigo-50 border-indigo-400 text-indigo-400' : ''} ${editable && !isLocked ? 'cursor-pointer' : ''}`}
+          className={`border rounded-lg px-3 py-2.5 text-sm font-bold w-52 h-12 shrink-0 flex items-center gap-2 ${ent ? 'bg-white border-[#2c5f4e] shadow-xs' : 'bg-gray-50 text-gray-300 border-dashed'} ${isLocked ? 'opacity-70' : ''} ${isSelected ? 'ring-2 ring-indigo-500' : ''} ${isDropTarget ? 'bg-indigo-50 border-indigo-400 text-indigo-400' : ''} ${editable && !isLocked ? 'cursor-pointer' : ''}`}
           onDragOver={editable && !isLocked ? handleDragOver : undefined}
           onDrop={editable && !isLocked ? (e) => handleTournamentDrop(e, slot) : undefined}
           onClick={editable && !isLocked ? handleTournamentSlotTap(slot, liveEnt) : undefined}
@@ -7568,6 +7568,35 @@ export default function App() {
       );
     };
 
+    // 枠の配置と勝ち上がりの線：枠の高さ48px、1回戦の枠の間隔72px（すき間24px）。r回戦目（0始まり）のk番目の枠の中心の高さ
+    const SLOT_HEIGHT = 48;
+    const SLOT_UNIT = 72;
+    const CONNECTOR_WIDTH = 32;
+    const bodyHeight = slotCount * SLOT_UNIT - (SLOT_UNIT - SLOT_HEIGHT);
+    const slotCenterY = (r, k) => SLOT_HEIGHT / 2 + (SLOT_UNIT / 2) * (Math.pow(2, r) - 1) + k * SLOT_UNIT * Math.pow(2, r);
+    // r回戦目の2枠ずつを結び、次の回戦の枠へつなぐ線（決勝は2枠を結ぶだけ）
+    const renderConnector = (r, isFinal) => (
+      <div className="shrink-0">
+        <div className="h-5 mb-1" />
+        <svg width={CONNECTOR_WIDTH} height={bodyHeight} className="block text-gray-400" aria-hidden="true">
+          {Array.from({ length: Math.floor(rounds[r].length / 2) }, (_, k) => {
+            const y1 = slotCenterY(r, k * 2);
+            const y2 = slotCenterY(r, k * 2 + 1);
+            const mid = CONNECTOR_WIDTH / 2;
+            return (
+              <path
+                key={`line-${r}-${k}`}
+                d={`M0 ${y1} H${mid} V${y2} H0 M${mid} ${(y1 + y2) / 2} H${isFinal ? mid + 10 : CONNECTOR_WIDTH}`}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+              />
+            );
+          })}
+        </svg>
+      </div>
+    );
+
     return (
       <div>
         {champion && (
@@ -7591,23 +7620,31 @@ export default function App() {
              <span className="text-xs font-bold text-orange-700">（準決勝の片方が不戦勝のため、3位決定戦なしで確定）</span>
           </div>
         )}
-        <div className="flex gap-8 p-4 min-w-max">
+        <div className="flex items-start p-4 min-w-max">
           {rounds.map((slots, rIdx) => (
             <React.Fragment key={`round-frag-${rIdx}`}>
-              <div className="flex flex-col justify-center" style={{ gap: `${24 * Math.pow(2, rIdx)}px` }}>
-                <div className="text-xs font-bold text-gray-500 text-center mb-1">{roundLabel(rIdx)}</div>
-                {slots.map(slot => renderSlot(slot))}
-              </div>
-              {/* 3位決定戦は準決勝の次、決勝の直前に配置する */}
-              {thirdPlaceMatch && rIdx === rounds.length - 2 && (
-                <div className="flex flex-col justify-center gap-2">
-                  <div className="text-xs font-bold text-gray-500 text-center mb-1">3位決定戦</div>
-                  {renderThirdPlaceSlot(thirdPlaceMatch.team1Id)}
-                  {renderThirdPlaceSlot(thirdPlaceMatch.team2Id)}
+              <div className="shrink-0">
+                <div className="h-5 mb-1 text-xs font-bold text-gray-500 text-center">{roundLabel(rIdx)}</div>
+                <div
+                  className="flex flex-col"
+                  style={{ paddingTop: `${slotCenterY(rIdx, 0) - SLOT_HEIGHT / 2}px`, gap: `${SLOT_UNIT * Math.pow(2, rIdx) - SLOT_HEIGHT}px` }}
+                >
+                  {slots.map(slot => renderSlot(slot))}
                 </div>
-              )}
+              </div>
+              {renderConnector(rIdx, rIdx === rounds.length - 1)}
             </React.Fragment>
           ))}
+          {/* 3位決定戦は、勝ち上がりの線と重ならないよう、決勝の右に配置する */}
+          {thirdPlaceMatch && rounds.length > 0 && (
+            <div className="shrink-0 ml-6">
+              <div className="h-5 mb-1 text-xs font-bold text-gray-500 text-center">3位決定戦</div>
+              <div className="flex flex-col gap-2" style={{ paddingTop: `${Math.max(0, slotCenterY(rounds.length - 1, 0) - SLOT_HEIGHT / 2)}px` }}>
+                {renderThirdPlaceSlot(thirdPlaceMatch.team1Id)}
+                {renderThirdPlaceSlot(thirdPlaceMatch.team2Id)}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );

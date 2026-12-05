@@ -7767,9 +7767,9 @@ export default function App() {
 
     // 枠の高さは、名前と所属の2行が入る高さにそろえる（線の位置を枠の中央に合わせるため）
     const BOX_HEIGHT = Math.max(nameSize * 2.2, nameSize * 1.15 + subSize * 1.1 + 8);
-    const renderBox = (ent, scoreLabel, isLoser, isSeed = false) => (
+    const renderBox = (ent, scoreLabel, isLoser, isSeed = false, dashed = false) => (
       <div
-        style={{ border: '1.5px solid #000', borderRadius: 4, padding: '2px 6px', height: BOX_HEIGHT, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, background: '#fff', overflow: 'hidden' }}
+        style={{ border: dashed ? '1.5px dashed #000' : '1.5px solid #000', borderRadius: 4, padding: '2px 6px', height: BOX_HEIGHT, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, background: '#fff', overflow: 'hidden' }}
       >
         <div style={{ minWidth: 0, flex: 1, opacity: isLoser ? 0.5 : 1 }}>
           <div style={{ fontSize: nameSize, fontWeight: 800, lineHeight: 1.15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', textDecoration: isLoser ? 'line-through' : 'none' }}>
@@ -7783,8 +7783,11 @@ export default function App() {
     );
 
     const renderSlotBox = (slot) => {
-      // 組が来ない枠：場所だけ空けて、何も描かない
-      if (!isVisibleSlot(slot)) return <div key={`ps-${slot}`} style={{ height: BOX_HEIGHT }} />;
+      // 組が来ない枠：1回戦の列は破線の空き枠を描き、2回戦より先は場所だけ空けて何も描かない
+      if (!isVisibleSlot(slot)) {
+        if (slot < 100) return <div key={`ps-${slot}`}>{renderBox(null, null, false, false, true)}</div>;
+        return <div key={`ps-${slot}`} style={{ height: BOX_HEIGHT }} />;
+      }
       const ent = getEntryAtSlot(slot) || (slot < 100 ? seedAtLeaf[slot] : null) || null;
       const played = isPlayedSlot(slot);
       // 不戦勝で通り過ぎる枠：組の名前は入らないので、枠は描かずに線だけを横に通す

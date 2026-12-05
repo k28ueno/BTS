@@ -10090,7 +10090,14 @@ export default function App() {
           {adminTab === 'matches' && (
             <div>
                <div className="flex flex-wrap justify-between items-center mb-6 gap-2">
-                  <h3 className="text-xl font-bold flex items-center gap-2"><IconMatch /> コート進行・ドラッグ＆ドロップ割当</h3>
+                  <div className="flex flex-wrap items-center gap-3">
+                     <h3 className="text-xl font-bold flex items-center gap-2"><IconMatch /> コート進行・ドラッグ＆ドロップ割当</h3>
+                     {/* 1・2部の予選を別会場で行う間に使う切り替え。入れ忘れ・外し忘れに気付けるよう、見出しの横に目立つ色で置く */}
+                     <label className={`flex items-center gap-2 text-base font-bold cursor-pointer whitespace-nowrap rounded-lg px-3 py-1.5 border-2 shadow-sm ${excludeUpperClasses ? 'bg-orange-500 border-orange-600 text-white' : 'bg-orange-50 border-orange-400 text-orange-700 hover:bg-orange-100'}`}>
+                        <input type="checkbox" className="w-5 h-5 accent-orange-600" checked={excludeUpperClasses} onChange={e => setExcludeUpperClasses(e.target.checked)} />
+                        1,2部を除く
+                     </label>
+                  </div>
                   <button
                     onClick={() => setPrintBlankSheetCount(1)}
                     className="flex items-center gap-1.5 bg-white border rounded-lg px-3 py-1.5 shadow-xs text-xs font-bold text-gray-600 hover:bg-gray-50 whitespace-nowrap"
@@ -10308,10 +10315,6 @@ export default function App() {
                <div>
                   <div className="flex items-center justify-between gap-2 mb-3">
                      <h4 className="font-bold text-sm text-gray-700 border-l-4 border-blue-500 pl-2">📋 優先対戦リスト (待機中の試合)</h4>
-                     <label className="flex items-center gap-1.5 text-sm font-bold text-gray-700 cursor-pointer whitespace-nowrap">
-                        <input type="checkbox" className="w-4 h-4" checked={excludeUpperClasses} onChange={e => setExcludeUpperClasses(e.target.checked)} />
-                        1,2部を除く
-                     </label>
                   </div>
                   <div
                     className="bg-white rounded-xl border p-4 shadow-sm max-h-[500px] overflow-y-auto lg:max-h-none lg:overflow-visible"

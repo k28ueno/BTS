@@ -7723,28 +7723,53 @@ export default function App() {
     const subSize = Math.max(9, Math.round(nameSize * 0.62));
     const GAP = '7mm';
 
-    // 組が来ることのない枠（その下の1回戦の列の枠に、組が1組も置かれていない枠）は破線にする。
-    // 不戦勝で組が進む枠は、試合が無くても組の名前が入るので実線のまま。
-    // 枠の下（1回戦の列の側）に組が1組でも置かれているかを、置かれた組の位置から調べる
-    const placedPositions = entries.filter(e => e.cls === cls && e.tournamentPosition != null).map(e => Number(e.tournamentPosition));
-    const leafRange = (slot) => {
-      const lv = slot < 100 ? 0 : Math.floor(slot / 100);
-      const idx = slot < 100 ? slot : slot % 100;
-      const size = Math.pow(2, lv);
-      return [(idx - 1) * size + 1, idx * size];
+    // その枠に組が来るか（今いる組・対戦カードの記録・下の回戦の枠から調べる）。組が来ない枠は描かない
+    const matchSlots = new Set();
+    matches.filter(m => m.cls === cls && m.matchType === 'tournament' && m.id.startsWith(`T-${cls}-`)).forEach(m => {
+      const [a, b] = m.id.slice(`T-${cls}-`.length).split('-').map(Number);
+      matchSlots.add(a); matchSlots.add(b);
+    });
+    // 下の回戦の2枠のうち上側の枠（1回戦の列ならnull）
+    const lowerSlotOf = (slot) => {
+      if (slot < 100) return null;
+      const lvl = Math.floor(slot / 100);
+      return (lvl - 1 === 0 ? 0 : (lvl - 1) * 100) + (slot - lvl * 100 - 1) * 2 + 1;
     };
-    const subtreeHasTeam = (slot) => {
-      const [from, to] = leafRange(slot);
-      return placedPositions.some(p => { const [pf, pt] = leafRange(p); return pf <= to && pt >= from; });
+    const makeHasTeam = (leafEntries) => {
+      const memo = {};
+      const has = (slot) => {
+        if (memo[slot] != null) return memo[slot];
+        let result = matchSlots.has(slot) || entries.some(e => e.cls === cls && e.tournamentPosition === slot) || !!leafEntries[slot];
+        const lower = lowerSlotOf(slot);
+        if (!result && lower != null) result = has(lower) || has(lower + 1);
+        memo[slot] = result;
+        return result;
+      };
+      return has;
     };
-    const isNoTeamSlot = (slot) => {
-      if (placedPositions.length === 0) return false; // 組を置く前は、すべて実線のまま
-      return !subtreeHasTeam(slot);
-    };
+    // 対戦カードの生成で、不戦勝の組は最初に試合をする枠へ移り、1回戦の列の元の枠は記録に残らない。
+    // 印刷では、その組を、下に組のいない範囲の一番上の1回戦の枠に置いて描き、生成の前と同じ形にする
+    const hasTeamWithoutSeeds = makeHasTeam({});
+    const seedAtLeaf = {};
+    entries.filter(e => e.cls === cls && e.tournamentPosition != null && e.tournamentPosition >= 100).forEach(e => {
+      const lower = lowerSlotOf(e.tournamentPosition);
+      if (hasTeamWithoutSeeds(lower) || hasTeamWithoutSeeds(lower + 1)) return;
+      const lvl = Math.floor(e.tournamentPosition / 100);
+      const firstLeaf = (e.tournamentPosition - lvl * 100 - 1) * Math.pow(2, lvl) + 1;
+      seedAtLeaf[firstLeaf] = e;
+    });
+    const hasTeam = makeHasTeam(seedAtLeaf);
+    const anyPlaced = entries.some(e => e.cls === cls && e.tournamentPosition != null);
+    // 組を置く前は、これまでどおり全部の枠を描く
+    const isVisibleSlot = (slot) => !anyPlaced || hasTeam(slot);
+    // その回戦で試合をする枠か（自分の側と相手の側の両方に組が来る）
+    const isPlayedSlot = (slot) => !anyPlaced || (hasTeam(slot) && hasTeam(getTournamentSlotInfo(slot).siblingSlot));
 
-    const renderBox = (ent, scoreLabel, isLoser, dashed = false) => (
+    // 枠の高さは、名前と所属の2行が入る高さにそろえる（線の位置を枠の中央に合わせるため）
+    const BOX_HEIGHT = Math.max(nameSize * 2.2, nameSize * 1.15 + subSize * 1.1 + 8);
+    const renderBox = (ent, scoreLabel, isLoser, isSeed = false) => (
       <div
-        style={{ border: dashed ? '1.5px dashed #000' : '1.5px solid #000', borderRadius: 4, padding: '2px 6px', minHeight: nameSize * 2.2, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, background: '#fff', overflow: 'hidden' }}
+        style={{ border: '1.5px solid #000', borderRadius: 4, padding: '2px 6px', height: BOX_HEIGHT, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, background: '#fff', overflow: 'hidden' }}
       >
         <div style={{ minWidth: 0, flex: 1, opacity: isLoser ? 0.5 : 1 }}>
           <div style={{ fontSize: nameSize, fontWeight: 800, lineHeight: 1.15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', textDecoration: isLoser ? 'line-through' : 'none' }}>
@@ -7752,12 +7777,24 @@ export default function App() {
           </div>
           {ent && ent.club && <div style={{ fontSize: subSize, color: '#444', lineHeight: 1.1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>（{ent.club}）</div>}
         </div>
+        {isSeed && <div style={{ fontSize: subSize, fontWeight: 800, border: '1px solid #000', borderRadius: 3, padding: '0 4px', flexShrink: 0, lineHeight: 1.3 }}>シード</div>}
         {scoreLabel && <div style={{ fontSize: subSize + 2, fontWeight: 800, fontFamily: 'monospace', flexShrink: 0 }}>{scoreLabel}</div>}
       </div>
     );
 
     const renderSlotBox = (slot) => {
-      const ent = getEntryAtSlot(slot);
+      // 組が来ない枠：場所だけ空けて、何も描かない
+      if (!isVisibleSlot(slot)) return <div key={`ps-${slot}`} style={{ height: BOX_HEIGHT }} />;
+      const ent = getEntryAtSlot(slot) || (slot < 100 ? seedAtLeaf[slot] : null) || null;
+      const played = isPlayedSlot(slot);
+      // 不戦勝で通り過ぎる枠：組の名前は入らないので、枠は描かずに線だけを横に通す
+      if (!played && !ent) {
+        return (
+          <div key={`ps-${slot}`} style={{ height: BOX_HEIGHT, position: 'relative' }}>
+            <div style={{ position: 'absolute', left: 0, right: 0, top: '50%', borderTop: '1.5px solid #000' }} />
+          </div>
+        );
+      }
       const { siblingSlot } = getTournamentSlotInfo(slot);
       const [lo, hi] = slot < siblingSlot ? [slot, siblingSlot] : [siblingSlot, slot];
       const pairMatch = matches.find(m => m.id === `T-${cls}-${lo}-${hi}`);
@@ -7767,7 +7804,9 @@ export default function App() {
         if (result) isLoser = String(result.winnerId) !== String(ent.id);
         scoreLabel = getGameWinLossText(pairMatch, ent.id);
       }
-      return <div key={`ps-${slot}`}>{renderBox(ent, scoreLabel, isLoser, isNoTeamSlot(slot) && !ent)}</div>;
+      // シード：この回戦で試合をしない組（1回戦の列に置かれ、相手がいない組）
+      const isSeed = anyPlaced && !!ent && !played;
+      return <div key={`ps-${slot}`}>{renderBox(ent, scoreLabel, isLoser, isSeed)}</div>;
     };
 
     const colHeader = (text) => (
@@ -7784,15 +7823,30 @@ export default function App() {
               <div key={`pr-${rIdx}`} style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
                 {colHeader(roundLabel(rIdx))}
                 <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-                  {pairs.map(([a, b], pIdx) => (
-                    <div key={`pg-${pIdx}`} style={{ flex: 1, position: 'relative', display: 'flex', flexDirection: 'column', justifyContent: 'space-around' }}>
-                      {renderSlotBox(a)}
-                      {renderSlotBox(b)}
-                      {/* 2枠の中央同士を結ぶ括弧と、次ラウンド（または優勝枠）への接続線 */}
-                      <div style={{ position: 'absolute', right: '-3.5mm', top: '25%', height: '50%', width: '3.5mm', borderTop: '1.5px solid #000', borderRight: '1.5px solid #000', borderBottom: '1.5px solid #000' }} />
-                      <div style={{ position: 'absolute', right: '-7mm', top: '50%', width: '3.5mm', borderTop: '1.5px solid #000' }} />
-                    </div>
-                  ))}
+                  {pairs.map(([a, b], pIdx) => {
+                    // 2枠を結ぶ線：両方に組が来るときは括弧、片方だけなら、その枠から中央へ下ろす（上げる）線だけ
+                    const hasA = isVisibleSlot(a);
+                    const hasB = isVisibleSlot(b);
+                    const line = '1.5px solid #000';
+                    return (
+                      <div key={`pg-${pIdx}`} style={{ flex: 1, position: 'relative', display: 'flex', flexDirection: 'column', justifyContent: 'space-around' }}>
+                        {renderSlotBox(a)}
+                        {renderSlotBox(b)}
+                        {hasA && hasB && (
+                          <div style={{ position: 'absolute', right: '-3.5mm', top: '25%', height: '50%', width: '3.5mm', borderTop: line, borderRight: line, borderBottom: line }} />
+                        )}
+                        {hasA && !hasB && (
+                          <div style={{ position: 'absolute', right: '-3.5mm', top: '25%', height: '25%', width: '3.5mm', borderTop: line, borderRight: line }} />
+                        )}
+                        {!hasA && hasB && (
+                          <div style={{ position: 'absolute', right: '-3.5mm', top: '50%', height: '25%', width: '3.5mm', borderBottom: line, borderRight: line }} />
+                        )}
+                        {(hasA || hasB) && (
+                          <div style={{ position: 'absolute', right: '-7mm', top: '50%', width: '3.5mm', borderTop: line }} />
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             );

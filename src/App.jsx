@@ -10766,7 +10766,8 @@ export default function App() {
             // ベース印刷は、名前等を抜くとどの賞状も同じ内容になるため、1部（1枚）だけ出力する
             const CERT_COPIES = 2;
             const printList = certPrintMode === 'custom' ? Array(customCopies).fill(customCertItem)
-              : certPrintMode === 'base' ? certList.slice(0, 1)
+              // ベース印刷は名前等を抜くので、決勝の結果が出る前でも（中身の無い賞状1件で）印刷できる
+              : certPrintMode === 'base' ? [certList[0] || { cls: '', rankLabel: '', team: { p1Name: '', p2Name: '', club: '' } }]
               : certPrintMode ? certList.flatMap(cert => Array(CERT_COPIES).fill(cert))
               : certList;
             const certCountText = `${certList.length}件×${CERT_COPIES}部＝${certList.length * CERT_COPIES}枚`;
@@ -10789,9 +10790,8 @@ export default function App() {
                     <>
                       <button
                         onClick={() => setCertPrintMode('base')}
-                        disabled={certList.length === 0}
-                        title="クラス名・入賞名・選手名・所属名を抜いた、用紙のベース（背景と定型文）だけを印刷します"
-                        className={`font-bold px-5 py-2.5 rounded shadow-sm flex items-center gap-2 ${certList.length === 0 ? 'bg-gray-200 text-gray-400 cursor-not-allowed' : 'bg-white border border-[#2c5f4e] text-[#2c5f4e] hover:bg-gray-50'}`}
+                        title="クラス名・入賞名・選手名・所属名を抜いた、用紙のベース（背景と定型文）だけを印刷します（決勝の結果が出る前でも印刷できます）"
+                        className="font-bold px-5 py-2.5 rounded shadow-sm flex items-center gap-2 bg-white border border-[#2c5f4e] text-[#2c5f4e] hover:bg-gray-50"
                       >
                         🖨️ ベース印刷（名前等なし）
                       </button>
@@ -10814,7 +10814,7 @@ export default function App() {
                     🖨️ 個別印刷（選んで印刷）
                   </button>
                   {certList.length === 0 ? (
-                    <p className="text-sm text-gray-500">まだ決勝が終了しているクラスがありません。決勝トーナメントの優勝・準優勝が決まると、ここに表示されます（3位の賞状も追加されます。3位決定戦を実施しなかった部は、準決勝で敗れた2組が同率3位です）。「個別印刷」では、クラス・順位・組を選んで（名前等は手で直せます）1件だけ印刷できます。</p>
+                    <p className="text-sm text-gray-500">まだ決勝が終了しているクラスがありません。決勝トーナメントの優勝・準優勝が決まると、ここに表示されます（3位の賞状も追加されます。3位決定戦を実施しなかった部は、準決勝で敗れた2組が同率3位です）。{config.certTemplate === 'badminton' ? '「ベース印刷」は、結果が出る前でも印刷できます。' : ''}「個別印刷」では、クラス・順位・組を選んで（名前等は手で直せます）1件だけ印刷できます。</p>
                   ) : config.certTemplate === 'badminton' ? (
                     <p className="text-sm text-gray-500">A4縦向きで、賞状ごとに改ページして印刷します（{certCountText}）。ペアの2人にそれぞれ渡すため、同じ表彰状を{CERT_COPIES}部ずつ続けて印刷します（画面の表示は1部ずつです）。先に「ベース印刷」で、クラス名・入賞名・選手名・所属名を抜いた用紙をつくり、その用紙に「本印刷」で、抜いた項目だけを重ねて印刷できます。「ベース印刷」は1部（1枚）だけ出力するため、必要な枚数（{certList.length * CERT_COPIES}枚）は印刷の画面の部数で指定してください。デザインはマスタ設定の「表彰状設定」で変更できます。「個別印刷」では、クラス・順位・組を選んで（名前等は手で直せます）1件だけ印刷できます。</p>
                   ) : (
@@ -10822,7 +10822,7 @@ export default function App() {
                   )}
                 </div>
                 <div className={`certificate-print-area print-area bg-gray-100 p-6 rounded-lg ${config.certTemplate === 'badminton' ? 'cert-portrait' : ''}`}>
-                  {certList.length === 0 && certPrintMode !== 'custom' ? (
+                  {certList.length === 0 && certPrintMode !== 'custom' && certPrintMode !== 'base' ? (
                     <p className="text-center text-gray-400 py-16">結果が確定しているクラスはまだありません。</p>
                   ) : config.certTemplate === 'badminton' ? printList.map(renderBadmintonCert) : printList.map(renderCert)}
                 </div>

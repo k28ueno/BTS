@@ -1616,6 +1616,21 @@ export default function App() {
 
   const STAFF_REFEREE_LABEL = "本部スタッフへ審判を依頼";
 
+  // 優先対戦リストで「1,2部を除く」にチェックしたとき、
+  // ・1部・2部の待機中の試合をリストに出さない
+  // ・1部・2部以外の試合の審判候補（自動・手動とも）から1部・2部の組を外す（1・2部の予選を別会場で行う間、本会場にいない組を審判に充てないため）
+  // 再読み込みで外れないよう、この端末に保存しておく
+  const [excludeUpperClasses, setExcludeUpperClassesState] = useState(() => {
+    try { return localStorage.getItem('bts_exclude_upper_classes') === '1'; } catch (e) { return false; }
+  });
+  const setExcludeUpperClasses = (checked) => {
+    setExcludeUpperClassesState(checked);
+    try { localStorage.setItem('bts_exclude_upper_classes', checked ? '1' : '0'); } catch (e) { /* 保存できなくても動作は続ける */ }
+  };
+  const isUpperClass = (cls) => /^[12]部/.test(String(cls || '').normalize('NFKC'));
+  // この組を、この試合の審判候補から外すかどうか（1部・2部の試合では、同じクラスの組が審判をするため外さない）
+  const isExcludedAsRefereeFor = (entry, m) => !!entry && !!m && excludeUpperClasses && isUpperClass(entry.cls) && !isUpperClass(m.cls);
+
   // 決勝トーナメントの「審判を担当できる敗退ペア」のプールを返す。
   // 予選敗退（決勝トーナメントに進出できなかった）ペアは大会終了後に帰ってしまうことが
   // 想定されるため対象に含めない。決勝トーナメントで実際に負けたペアだけを、ラウンドを
@@ -1715,7 +1730,7 @@ export default function App() {
     const findCandidates = (excludeIds) => {
       const classRank = (e) => (e.cls !== m.cls ? 1 : 0);
       return entries
-        .filter(e => e.checkedIn && !withdrawnIds.has(String(e.id)) && !excludeIds.has(String(e.id)) && !occupiedRefIds.has(String(e.id)))
+        .filter(e => e.checkedIn && !withdrawnIds.has(String(e.id)) && !excludeIds.has(String(e.id)) && !occupiedRefIds.has(String(e.id)) && !isExcludedAsRefereeFor(e, m))
         .sort((a, b) =>
           classRank(a) - classRank(b) ||
           Number(hasPendingMatchOfOwn(String(a.id))) - Number(hasPendingMatchOfOwn(String(b.id))) ||
@@ -1793,6 +1808,7 @@ export default function App() {
         if (String(roleId) === t1 || String(roleId) === t2) return '直後に連戦になるため';
         if (busyIds.has(String(roleId))) return '他のコートで試合中または審判中のため';
         if (m.status !== 'completed' && withdrawnIds.has(String(roleId))) return '棄権しているため';
+        if (m.status !== 'completed' && isExcludedAsRefereeFor(entries.find(x => String(x.id) === String(roleId)), m)) return '「1,2部を除く」にしているため';
         return null;
       };
 
@@ -1915,7 +1931,7 @@ export default function App() {
     const t1 = String(m.team1Id);
     const t2 = String(m.team2Id);
     return entries
-      .filter(e => e.checkedIn && String(e.id) !== t1 && String(e.id) !== t2)
+      .filter(e => e.checkedIn && String(e.id) !== t1 && String(e.id) !== t2 && !isExcludedAsRefereeFor(e, m))
       .map(e => {
         const busy = busyMap.get(String(e.id));
         if (busy) {
@@ -1975,9 +1991,6 @@ export default function App() {
   };
 
   const getSortedWaitingMatches = () => getWaitingMatchPlan().list;
-  // 優先対戦リストで「1,2部を除く」にチェックしたとき、1部・2部の待機中の試合をリストに出さない（表示だけで、試合には影響しない）
-  const [excludeUpperClasses, setExcludeUpperClasses] = useState(false);
-  const isUpperClass = (cls) => /^[12]部/.test(String(cls || '').normalize('NFKC'));
   const getListedWaitingMatches = () => getSortedWaitingMatches().filter(m => !(excludeUpperClasses && isUpperClass(m.cls)));
 
   // 優先対戦リストの並び順と、先頭に出す「〇コート向け」の候補（試合ID→コート番号）を返す

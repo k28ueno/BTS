@@ -7095,6 +7095,41 @@ export default function App() {
     setTieOrderDraft(prev => { const next = { ...prev }; delete next[key]; return next; });
   };
 
+  // 確定した同着の順位を取り消して、赤い順位表で決め直せるようにする。
+  // 決勝の対戦カードができた後は、順位を変えると組み合わせと合わなくなるため、やり直せない
+  const resetTieOrder = (cls, group, cluster) => {
+    if (matches.some(m => m.cls === cls && m.matchType === 'tournament')) {
+      setDialog({
+        title: "やり直せません",
+        message: `【${cls}】は決勝トーナメントの対戦カードが作られているため、抽選などで決めた順位をやり直せません。`,
+        onClose: () => setDialog(null)
+      });
+      return;
+    }
+    const order = cluster.members.slice().sort((a, b) => (a.tieRank ?? 999) - (b.tieRank ?? 999)).map(m => m.id);
+    const names = order.map(id => getTeamNameWithClub(id)).join('、');
+    const hasPlaced = entries.some(e => e.cls === cls && e.tournamentPosition != null);
+    setDialog({
+      title: "順位をやり直す",
+      message: (
+        <div className="text-left space-y-2 text-sm">
+          <p>グループ{group}の、抽選などで決めた順位（{names}）を取り消して、決め直せるようにします。</p>
+          <p>取り消すと、赤い順位表が出ます。今の順序から並べ替えて、もう一度「この順序で確定」を押してください。</p>
+          {hasPlaced && <p className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2">⚠️ 決勝の枠に置いた組は、自動では入れ替わりません。決め直した後、枠の配置を確かめてください。</p>}
+        </div>
+      ),
+      confirmText: "やり直す",
+      confirmBg: "bg-orange-500 hover:bg-orange-600",
+      onConfirm: async () => {
+        setDialog(null);
+        // 赤い順位表は、確定していた順序から並べ替えを始められるようにする
+        setTieOrderDraft(prev => ({ ...prev, [getTieClusterKey(cls, group, cluster)]: order }));
+        await Promise.all(order.map(id => handleSetTieRank(id, '')));
+      },
+      onClose: () => setDialog(null)
+    });
+  };
+
   // 予選リーグの対戦カードが1件以上生成済み、かつ全試合が完了しているか
   const isLeagueComplete = (cls) => {
     const leagueMatches = matches.filter(m => m.cls === cls && m.matchType === 'league');
@@ -9635,8 +9670,38 @@ export default function App() {
                   const groupsWithTies = activeGroups
                     .map(g => ({ group: g, standings: getGroupStandings(drawClass, g), unresolvedClusters: getTieClusters(drawClass, g).filter(c => !c.resolved) }))
                     .filter(x => x.unresolvedClusters.length > 0);
-                  if (groupsWithTies.length === 0) return null;
+                  // 抽選などで順位を確定済みの同着（やり直しのボタンを出す）
+                  const resolvedTies = activeGroups.flatMap(g => {
+                    const standings = getGroupStandings(drawClass, g);
+                    return getTieClusters(drawClass, g).filter(c => c.resolved).map(cluster => ({ group: g, standings, cluster }));
+                  });
+                  if (groupsWithTies.length === 0 && resolvedTies.length === 0) return null;
                   return (
+                    <>
+                    {resolvedTies.length > 0 && (
+                      <div className="mb-4 p-3 bg-gray-50 border border-gray-300 rounded-lg space-y-2">
+                        <p className="text-sm font-bold text-gray-700">抽選などで決めた順位（間違えたときは「順位をやり直す」で決め直せます）</p>
+                        {resolvedTies.map(({ group, standings, cluster }) => {
+                          const ordered = cluster.members.slice().sort((a, b) => a.tieRank - b.tieRank);
+                          return (
+                            <div key={getTieClusterKey(drawClass, group, cluster)} className="flex flex-wrap items-center gap-2 text-sm bg-white border rounded-lg px-3 py-2">
+                              <span className="font-bold text-gray-700">グループ{group}</span>
+                              <span className="flex-1 min-w-0 text-gray-700">
+                                {ordered.map(m => `${standings.findIndex(x => x.id === m.id) + 1}位 ${getTeamNameWithClub(m.id)}`).join('　')}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => resetTieOrder(drawClass, group, cluster)}
+                                className="px-3 py-1 bg-white border border-orange-400 text-orange-700 hover:bg-orange-50 text-xs font-bold rounded shadow-sm"
+                              >
+                                順位をやり直す
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {groupsWithTies.length > 0 && (
                     <div className="mb-4 p-4 bg-red-50 border border-red-300 rounded-lg space-y-4">
                       <p className="text-sm text-red-700 font-bold">⚠️ 予選順位が勝敗・得失点差・総得点まで完全に同着の組があります。該当する組にジャンケンまたは抽選で決定した順位を入力してください。</p>
                       {groupsWithTies.map(({ group, standings, unresolvedClusters }) => {
@@ -9742,6 +9807,8 @@ export default function App() {
                         );
                       })}
                     </div>
+                    )}
+                    </>
                   );
                 })()}
                 <div className="flex gap-6">
@@ -10988,7 +11055,7 @@ export default function App() {
               {/* 6. 予選順位が完全に同着の場合 */}
               <div className="bg-white border-2 rounded-xl p-6 shadow-sm space-y-3">
                  <h4 className="font-extrabold text-xl text-gray-800 mb-1 flex items-center gap-2">⑥ 予選順位が完全に同着の場合</h4>
-                 <p className="text-sm text-gray-600 leading-relaxed">勝敗数・得失点差・総得点のすべてが同じ組が出た場合、システムでは順位を自動的に決定できません。「ドロー編成」→「決勝トーナメント」タブを開くと、該当グループの順位表が赤色で表示されます。当日ジャンケンまたは抽選で順位を決定し、同着の組の行をドラッグ（スマホ等タッチ操作の場合は▲▼ボタン）で正しい順に並べ替えたうえで「この順序で確定」ボタンを押してください。確定すると、予選順位表・決勝トーナメントの進出組に自動的に反映されます。決勝へ進む順位に未確定の同着があるまま、自動配置や対戦カードの生成をしようとすると、確認画面が出ます。なお「当日の進行状況・対戦表」（参加者向け画面）には、順位確定までの間「順位は事務局にて決定次第、更新されます」という注意書きのみが表示され、参加者側からの入力はできません。</p>
+                 <p className="text-sm text-gray-600 leading-relaxed">勝敗数・得失点差・総得点のすべてが同じ組が出た場合、システムでは順位を自動的に決定できません。「ドロー編成」→「決勝トーナメント」タブを開くと、該当グループの順位表が赤色で表示されます。当日ジャンケンまたは抽選で順位を決定し、同着の組の行をドラッグ（スマホ等タッチ操作の場合は▲▼ボタン）で正しい順に並べ替えたうえで「この順序で確定」ボタンを押してください。確定すると、予選順位表・決勝トーナメントの進出組に自動的に反映されます。確定した順位を間違えた場合は、同じ画面の「抽選などで決めた順位」の欄で「順位をやり直す」を押すと、決め直せます（決勝トーナメントの対戦カードを作った後は、やり直せません）。決勝へ進む順位に未確定の同着があるまま、自動配置や対戦カードの生成をしようとすると、確認画面が出ます。なお「当日の進行状況・対戦表」（参加者向け画面）には、順位確定までの間「順位は事務局にて決定次第、更新されます」という注意書きのみが表示され、参加者側からの入力はできません。</p>
               </div>
 
               {/* 7. よくある操作・トラブル対応 */}

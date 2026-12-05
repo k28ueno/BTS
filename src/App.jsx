@@ -7723,7 +7723,8 @@ export default function App() {
     const subSize = Math.max(9, Math.round(nameSize * 0.62));
     const GAP = '7mm';
 
-    // その回戦で実際の試合が無い枠（組が来ない枠や、相手がいない不戦勝の枠）は破線にする。
+    // 組が来ることのない枠（その下の1回戦の列の枠に、組が1組も置かれていない枠）は破線にする。
+    // 不戦勝で組が進む枠は、試合が無くても組の名前が入るので実線のまま。
     // 枠の下（1回戦の列の側）に組が1組でも置かれているかを、置かれた組の位置から調べる
     const placedPositions = entries.filter(e => e.cls === cls && e.tournamentPosition != null).map(e => Number(e.tournamentPosition));
     const leafRange = (slot) => {
@@ -7736,10 +7737,9 @@ export default function App() {
       const [from, to] = leafRange(slot);
       return placedPositions.some(p => { const [pf, pt] = leafRange(p); return pf <= to && pt >= from; });
     };
-    const isNoMatchSlot = (slot) => {
+    const isNoTeamSlot = (slot) => {
       if (placedPositions.length === 0) return false; // 組を置く前は、すべて実線のまま
-      const { siblingSlot } = getTournamentSlotInfo(slot);
-      return !subtreeHasTeam(slot) || !subtreeHasTeam(siblingSlot);
+      return !subtreeHasTeam(slot);
     };
 
     const renderBox = (ent, scoreLabel, isLoser, dashed = false) => (
@@ -7767,7 +7767,7 @@ export default function App() {
         if (result) isLoser = String(result.winnerId) !== String(ent.id);
         scoreLabel = getGameWinLossText(pairMatch, ent.id);
       }
-      return <div key={`ps-${slot}`}>{renderBox(ent, scoreLabel, isLoser, isNoMatchSlot(slot))}</div>;
+      return <div key={`ps-${slot}`}>{renderBox(ent, scoreLabel, isLoser, isNoTeamSlot(slot) && !ent)}</div>;
     };
 
     const colHeader = (text) => (

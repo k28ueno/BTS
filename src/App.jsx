@@ -4236,7 +4236,8 @@ export default function App() {
   };
 
   // 選択中クラスのリーグ戦表／トーナメント表をA4で印刷する
-  const handlePrintDrawSheet = (type, withStandings = true) => {
+  // namesHidden=true は、トーナメント表の「枠のみ」（組の名前・所属・スコアを抜いて、枠・線・シードだけを印刷）
+  const handlePrintDrawSheet = (type, withStandings = true, namesHidden = false) => {
     if (type === 'league') {
       const hasGroups = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].some(g => entries.some(e => e.cls === drawClass && e.group === g));
       if (!hasGroups) {
@@ -4247,7 +4248,7 @@ export default function App() {
       setDialog({ title: "印刷できません", message: `【${drawClass}】の決勝トーナメント枠がありません。`, onClose: () => setDialog(null) });
       return;
     }
-    setPrintDrawSheet({ type, cls: drawClass, withStandings });
+    setPrintDrawSheet({ type, cls: drawClass, withStandings, namesHidden });
   };
 
   const handleAutoDraw = async (confirmed = false) => {
@@ -7683,7 +7684,8 @@ export default function App() {
 
   // 決勝トーナメント表のA4横・印刷専用レイアウト。画面用（renderTournamentTree）の固定幅カードではなく、
   // 用紙いっぱいに各ラウンドの列を等分して広げ、枠数に応じて文字サイズも大きくする
-  const renderTournamentPrintSheet = (cls) => {
+  // namesHidden=true のときは、組の名前・所属・スコアを書かずに、枠・線・「シード」だけを描く（手書き用）
+  const renderTournamentPrintSheet = (cls, { namesHidden = false } = {}) => {
     const slotCount = getTournamentSlotCount(cls);
     const getEntryAtSlot = (slot) => {
       const bySlot = entries.find(e => e.cls === cls && e.tournamentPosition === slot);
@@ -7767,7 +7769,11 @@ export default function App() {
 
     // 枠の高さは、名前と所属の2行が入る高さにそろえる（線の位置を枠の中央に合わせるため）
     const BOX_HEIGHT = Math.max(nameSize * 2.2, nameSize * 1.15 + subSize * 1.1 + 8);
-    const renderBox = (ent, scoreLabel, isLoser, isSeed = false, dashed = false) => (
+    const renderBox = (entToShow, scoreLabelToShow, loserToShow, isSeed = false, dashed = false) => {
+      const ent = namesHidden ? null : entToShow;
+      const isLoser = namesHidden ? false : loserToShow; // 枠のみの印刷では、負けた組の取り消し線も出さない
+      const scoreLabel = namesHidden ? null : scoreLabelToShow;
+      return (
       <div
         style={{ border: dashed ? '1.5px dashed #000' : '1.5px solid #000', borderRadius: 4, padding: '2px 6px', height: BOX_HEIGHT, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, background: '#fff', overflow: 'hidden' }}
       >
@@ -7780,7 +7786,8 @@ export default function App() {
         {isSeed && <div style={{ fontSize: subSize, fontWeight: 800, border: '1px solid #000', borderRadius: 3, padding: '0 4px', flexShrink: 0, lineHeight: 1.3 }}>シード</div>}
         {scoreLabel && <div style={{ fontSize: subSize + 2, fontWeight: 800, fontFamily: 'monospace', flexShrink: 0 }}>{scoreLabel}</div>}
       </div>
-    );
+      );
+    };
 
     const renderSlotBox = (slot) => {
       // 組が来ない枠：1回戦の列は破線の空き枠を描き、2回戦より先は場所だけ空けて何も描かない
@@ -9406,6 +9413,13 @@ export default function App() {
                        className="px-4 py-2 rounded font-bold shadow-sm bg-white border border-gray-300 hover:bg-gray-50 text-gray-700"
                      >
                         🖨️ トーナメント表
+                     </button>
+                     <button
+                       onClick={() => handlePrintDrawSheet('tournament', true, true)}
+                       title="組の名前・所属・スコアを書かずに、枠と線と「シード」だけを印刷します（手書き用）"
+                       className="px-4 py-2 rounded font-bold shadow-sm bg-white border border-gray-300 hover:bg-gray-50 text-gray-700"
+                     >
+                        🖨️ トーナメント表(枠のみ)
                      </button>
                      {isTournamentComplete(drawClass) && (
                         <span className="text-xs text-gray-500 font-bold">※ 決勝トーナメントは終了済みのため、誤操作防止のためボタンを無効化しています</span>
@@ -11546,7 +11560,7 @@ export default function App() {
         }
 
         if (printDrawSheet) {
-          const { type, cls, withStandings = true } = printDrawSheet;
+          const { type, cls, withStandings = true, namesHidden = false } = printDrawSheet;
           const sheetHeader = (
             <div className="mb-3 border-b-2 border-black pb-1.5">
               <div className="text-xs text-gray-600">{config.title}　{config.date}</div>
@@ -11635,7 +11649,7 @@ export default function App() {
             <div className="print-only-area">
               <div className="p-3 bg-white text-black">
                 {sheetHeader}
-                {renderTournamentPrintSheet(cls)}
+                {renderTournamentPrintSheet(cls, { namesHidden })}
               </div>
             </div>
           );

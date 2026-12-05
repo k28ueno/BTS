@@ -1193,7 +1193,12 @@ export default function App() {
   const [scoreModal, setScoreModal] = useState(null);
   const [paperScoreMode, setPaperScoreMode] = useState(false); // ドロー編成（予選リーグ）：紙の記録からスコアを入力する表を表示する
   const [printMatchId, setPrintMatchId] = useState(null); // スコアシート印刷対象の試合ID
-  const [certPrintMode, setCertPrintMode] = useState(null); // 表彰状の印刷中の種類：'all'（全体）／'base'（クラス名・入賞名・選手名・所属名を抜いたベース）／'overlay'（抜いた項目だけ）。nullは印刷していない
+  const [certPrintMode, setCertPrintMode] = useState(null); // 表彰状の印刷中の種類：'all'（全体）／'base'（クラス名・入賞名・選手名・所属名を抜いたベース）／'overlay'（抜いた項目だけ）／'custom'（個別に選んで印刷）。nullは印刷していない
+  // 表彰状の「個別印刷」：クラス・順位・組を選び、名前等を手で直して1件だけ印刷する。
+  // 印刷の種類（layout）は 'overlay'（名前等のみ）／'all'（全体）。画面を閉じても入力内容は残す
+  const [customCertOpen, setCustomCertOpen] = useState(false);
+  // cls＝組を選ぶためのクラス／clsLabel＝表彰状に印刷するクラス名（手で直せる）
+  const [customCert, setCustomCert] = useState({ cls: '', clsLabel: '', rankLabel: '優勝', teamId: '', p1Name: '', p2Name: '', club: '', copies: 2, layout: 'overlay' });
   const [printBlankSheetCount, setPrintBlankSheetCount] = useState(null); // 白紙スコアシートの印刷トリガー（1件固定）。nullは非表示
   const [printDrawSheet, setPrintDrawSheet] = useState(null); // リーグ戦表／トーナメント表のA4印刷対象 { type: 'league'|'tournament', cls }。nullは非表示
 
@@ -5781,6 +5786,7 @@ export default function App() {
     setTapMoveSelection(null);
     setDraggingMatchId(null);
     setRefTooltipOpenKey(null);
+    setCustomCertOpen(false);
     discardEditForm(); // 管理者が編集していたエントリーの連絡先などを残さない
   };
   const logoutAdmin = () => {
@@ -10625,6 +10631,52 @@ export default function App() {
               result.thirdPlaces.forEach(team => certList.push({ cls, rankLabel: '3位', team }));
             });
 
+            const isFullPrintLocked = LOCK_CERT_FULL_PRINT && config.certTemplate === 'badminton';
+
+            // 個別印刷の内容。バドミントン記念柄は「名前等のみ」か「全体」を選べる（全体がロック中は名前等のみ）。それ以外のデザインは全体を印刷する
+            const customLayout = config.certTemplate === 'badminton' ? (isFullPrintLocked ? 'overlay' : customCert.layout) : 'all';
+            const customCopies = Math.min(10, Math.max(1, parseInt(customCert.copies, 10) || 1));
+            const customCertItem = { cls: customCert.clsLabel, rankLabel: customCert.rankLabel, team: { p1Name: customCert.p1Name, p2Name: customCert.p2Name, club: customCert.club } };
+            const canPrintCustom = !!(customCert.clsLabel.trim() && customCert.rankLabel.trim() && customCert.p1Name.trim());
+            // 表彰状の表示の種類（個別印刷のときは、選んだ印刷の種類で描く）
+            const certViewMode = certPrintMode === 'custom' ? customLayout : certPrintMode;
+
+            // 個別印刷で選べる組：そのクラスの決勝トーナメント進出組（決勝の枠に入っている組、または決勝の対戦カードに出てくる組）
+            const getQualifiedTeams = (cls) => {
+              const inTournament = new Set();
+              matches.forEach(m => {
+                if (m.cls === cls && m.matchType === 'tournament') { inTournament.add(String(m.team1Id)); inTournament.add(String(m.team2Id)); }
+              });
+              return entries
+                .filter(e => e.cls === cls && ((e.tournamentPosition !== null && e.tournamentPosition !== undefined && e.tournamentPosition !== '') || inTournament.has(String(e.id))))
+                .sort((a, b) => String(a.group || '').localeCompare(String(b.group || '')) || String(a.id).localeCompare(String(b.id)));
+            };
+            // 決勝の結果が出ている組には、選ぶときの目印として順位を添える
+            const getResultMark = (cls, id) => {
+              const result = getClassFinalResult(cls);
+              if (!result) return '';
+              if (String(result.champion?.id) === String(id)) return '【優勝】';
+              if (String(result.runnerUp?.id) === String(id)) return '【準優勝】';
+              if ((result.thirdPlaces || []).some(t => String(t.id) === String(id))) return '【3位】';
+              return '';
+            };
+            const openCustomCert = () => {
+              setCustomCert(prev => prev.cls ? prev : { ...prev, cls: config.classes[0] || '', clsLabel: config.classes[0] || '' });
+              setCustomCertOpen(true);
+            };
+            const selectCustomTeam = (id) => {
+              const e = entries.find(x => String(x.id) === String(id));
+              setCustomCert(prev => e
+                ? { ...prev, teamId: String(e.id), p1Name: e.p1Name || '', p2Name: e.p2Name || '', club: e.club || '' }
+                : { ...prev, teamId: '' });
+            };
+            // 印刷する前に画面を閉じる（開いたままだと、画面内の見本が印刷のページ数に影響するため）。入力内容は残る
+            const printCustomCert = () => {
+              if (!canPrintCustom) return;
+              setCustomCertOpen(false);
+              setCertPrintMode('custom');
+            };
+
             // 「令和8年12月6日(日)」形式から曜日を除き、数字の前に全角スペースを挟んだ
             // 「令和　8年　12月6日」形式に変換する（バドミントン記念柄テンプレート専用の日付表記）
             const formatBadmintonDate = (dateStr) => {
@@ -10654,12 +10706,13 @@ export default function App() {
             const renderBadmintonCert = ({ cls, rankLabel, team }, idx) => (
               <div
                 key={`badmin-${cls}-${rankLabel}-${idx}`}
-                className={`cert-page-badmin shadow-md mb-8 mx-auto ${certPrintMode === 'base' ? 'cert-mode-base' : certPrintMode === 'overlay' ? 'cert-mode-overlay' : ''}`}
-                style={{ maxWidth: 640, backgroundImage: certPrintMode === 'overlay' ? 'none' : `url(${certBadmintonBg})`, '--cert-badmin-font': badmintonCertFontFamily }}
+                className={`cert-page-badmin shadow-md mb-8 mx-auto ${certViewMode === 'base' ? 'cert-mode-base' : certViewMode === 'overlay' ? 'cert-mode-overlay' : ''}`}
+                style={{ maxWidth: 640, backgroundImage: certViewMode === 'overlay' ? 'none' : `url(${certBadmintonBg})`, '--cert-badmin-font': badmintonCertFontFamily }}
               >
                 <div className="cert-badmin-class">{withStandardDigits(cls)}</div>
                 <div className="cert-badmin-rank">{rankLabel}</div>
-                <div className="cert-badmin-pair-names">{withStandardDigits(team.p1Name)}<span className="cert-badmin-honorific">様</span>・{withStandardDigits(team.p2Name)}<span className="cert-badmin-honorific">様</span></div>
+                {/* 個別印刷で2人目の名前を空にしたときは、1人分だけ載せる */}
+                <div className="cert-badmin-pair-names">{withStandardDigits(team.p1Name)}<span className="cert-badmin-honorific">様</span>{team.p2Name ? <>・{withStandardDigits(team.p2Name)}<span className="cert-badmin-honorific">様</span></> : null}</div>
                 {team.club && <div className="cert-badmin-club">（{withStandardDigits(team.club)}）</div>}
                 <hr className="cert-badmin-rule" />
                 <p className="cert-badmin-body">
@@ -10687,7 +10740,7 @@ export default function App() {
                 <div className="cert-frame-inner">
                   <h2 className="cert-title">表彰状</h2>
                   <div className="cert-body-block">
-                    <p className="cert-recipient">{team.p1Name}・{team.p2Name}{team.club && <span className="cert-club">（{team.club}）</span>}<span className="cert-hon">殿</span></p>
+                    <p className="cert-recipient">{team.p1Name}{team.p2Name ? `・${team.p2Name}` : ''}{team.club && <span className="cert-club">（{team.club}）</span>}<span className="cert-hon">殿</span></p>
                     <p className="cert-body">
                       あなたがたは {config.title}<br />
                       {cls}において<span className="cert-rank-word">{rankLabel}</span>の栄誉に輝かれました<br />
@@ -10712,12 +10765,12 @@ export default function App() {
             // 表彰状は、ペアの2人にそれぞれ渡すため、同じものを2部ずつ続けて印刷する（画面のプレビューは1部ずつ）。
             // ベース印刷は、名前等を抜くとどの賞状も同じ内容になるため、1部（1枚）だけ出力する
             const CERT_COPIES = 2;
-            const printList = certPrintMode === 'base' ? certList.slice(0, 1)
+            const printList = certPrintMode === 'custom' ? Array(customCopies).fill(customCertItem)
+              : certPrintMode === 'base' ? certList.slice(0, 1)
               : certPrintMode ? certList.flatMap(cert => Array(CERT_COPIES).fill(cert))
               : certList;
             const certCountText = `${certList.length}件×${CERT_COPIES}部＝${certList.length * CERT_COPIES}枚`;
 
-            const isFullPrintLocked = LOCK_CERT_FULL_PRINT && config.certTemplate === 'badminton';
             const isFullPrintDisabled = isFullPrintLocked || certList.length === 0;
 
             return (
@@ -10752,19 +10805,136 @@ export default function App() {
                       </button>
                     </>
                   )}
+                  {/* 決勝の結果が出る前でも使えるよう、常に押せるようにする */}
+                  <button
+                    onClick={openCustomCert}
+                    title="クラス・順位・組を選び（名前等は手で直せます）、1件だけ印刷します"
+                    className="font-bold px-5 py-2.5 rounded shadow-sm flex items-center gap-2 bg-white border border-[#2c5f4e] text-[#2c5f4e] hover:bg-gray-50"
+                  >
+                    🖨️ 個別印刷（選んで印刷）
+                  </button>
                   {certList.length === 0 ? (
-                    <p className="text-sm text-gray-500">まだ決勝が終了しているクラスがありません。決勝トーナメントの優勝・準優勝が決まると、ここに表示されます（3位の賞状も追加されます。3位決定戦を実施しなかった部は、準決勝で敗れた2組が同率3位です）。</p>
+                    <p className="text-sm text-gray-500">まだ決勝が終了しているクラスがありません。決勝トーナメントの優勝・準優勝が決まると、ここに表示されます（3位の賞状も追加されます。3位決定戦を実施しなかった部は、準決勝で敗れた2組が同率3位です）。「個別印刷」では、クラス・順位・組を選んで（名前等は手で直せます）1件だけ印刷できます。</p>
                   ) : config.certTemplate === 'badminton' ? (
-                    <p className="text-sm text-gray-500">A4縦向きで、賞状ごとに改ページして印刷します（{certCountText}）。ペアの2人にそれぞれ渡すため、同じ表彰状を{CERT_COPIES}部ずつ続けて印刷します（画面の表示は1部ずつです）。先に「ベース印刷」で、クラス名・入賞名・選手名・所属名を抜いた用紙をつくり、その用紙に「本印刷」で、抜いた項目だけを重ねて印刷できます。「ベース印刷」は1部（1枚）だけ出力するため、必要な枚数（{certList.length * CERT_COPIES}枚）は印刷の画面の部数で指定してください。デザインはマスタ設定の「表彰状設定」で変更できます。</p>
+                    <p className="text-sm text-gray-500">A4縦向きで、賞状ごとに改ページして印刷します（{certCountText}）。ペアの2人にそれぞれ渡すため、同じ表彰状を{CERT_COPIES}部ずつ続けて印刷します（画面の表示は1部ずつです）。先に「ベース印刷」で、クラス名・入賞名・選手名・所属名を抜いた用紙をつくり、その用紙に「本印刷」で、抜いた項目だけを重ねて印刷できます。「ベース印刷」は1部（1枚）だけ出力するため、必要な枚数（{certList.length * CERT_COPIES}枚）は印刷の画面の部数で指定してください。デザインはマスタ設定の「表彰状設定」で変更できます。「個別印刷」では、クラス・順位・組を選んで（名前等は手で直せます）1件だけ印刷できます。</p>
                   ) : (
-                    <p className="text-sm text-gray-500">A4横向きで、賞状ごとに改ページして印刷します（{certCountText}）。ペアの2人にそれぞれ渡すため、同じ表彰状を{CERT_COPIES}部ずつ続けて印刷します（画面の表示は1部ずつです）。発行団体名・代表者名・印鑑画像はマスタ設定の「表彰状設定」で変更できます。</p>
+                    <p className="text-sm text-gray-500">A4横向きで、賞状ごとに改ページして印刷します（{certCountText}）。ペアの2人にそれぞれ渡すため、同じ表彰状を{CERT_COPIES}部ずつ続けて印刷します（画面の表示は1部ずつです）。発行団体名・代表者名・印鑑画像はマスタ設定の「表彰状設定」で変更できます。「個別印刷」では、クラス・順位・組を選んで（名前等は手で直せます）1件だけ印刷できます。</p>
                   )}
                 </div>
                 <div className={`certificate-print-area print-area bg-gray-100 p-6 rounded-lg ${config.certTemplate === 'badminton' ? 'cert-portrait' : ''}`}>
-                  {certList.length === 0 ? (
+                  {certList.length === 0 && certPrintMode !== 'custom' ? (
                     <p className="text-center text-gray-400 py-16">結果が確定しているクラスはまだありません。</p>
                   ) : config.certTemplate === 'badminton' ? printList.map(renderBadmintonCert) : printList.map(renderCert)}
                 </div>
+
+                {customCertOpen && (() => {
+                  const teams = customCert.cls ? getQualifiedTeams(customCert.cls) : [];
+                  const inputCls = 'w-full border rounded px-3 py-2 text-base';
+                  return (
+                    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+                      <div className="bg-white rounded-xl shadow-xl w-full max-w-4xl max-h-[92vh] overflow-y-auto p-6">
+                        <h4 className="text-lg font-bold mb-4">🖨️ 表彰状の個別印刷</h4>
+                        <div className="flex flex-col md:flex-row gap-6">
+                          <div className="flex-1 space-y-4">
+                            <div>
+                              <div className="text-sm font-bold text-gray-700 mb-1">クラス</div>
+                              <select
+                                className={inputCls}
+                                value={customCert.cls}
+                                onChange={e => { const v = e.target.value; setCustomCert(prev => ({ ...prev, cls: v, clsLabel: v, teamId: '' })); }}
+                              >
+                                {config.classes.map(c => <option key={c} value={c}>{c}</option>)}
+                              </select>
+                              <input className={`${inputCls} mt-1.5`} value={customCert.clsLabel} placeholder="表彰状に載せるクラス名" onChange={e => { const v = e.target.value; setCustomCert(prev => ({ ...prev, clsLabel: v })); }} />
+                            </div>
+                            <div>
+                              <div className="text-sm font-bold text-gray-700 mb-1">順位</div>
+                              <div className="flex gap-2 mb-1.5">
+                                {['優勝', '準優勝', '3位'].map(r => (
+                                  <button
+                                    key={r}
+                                    type="button"
+                                    onClick={() => setCustomCert(prev => ({ ...prev, rankLabel: r }))}
+                                    className={`px-4 py-1.5 rounded border font-bold text-sm ${customCert.rankLabel === r ? 'bg-[#2c5f4e] text-white border-[#2c5f4e]' : 'bg-white text-gray-700 hover:bg-gray-50'}`}
+                                  >
+                                    {r}
+                                  </button>
+                                ))}
+                              </div>
+                              <input className={inputCls} value={customCert.rankLabel} placeholder="表彰状に載せる順位" onChange={e => { const v = e.target.value; setCustomCert(prev => ({ ...prev, rankLabel: v })); }} />
+                            </div>
+                            <div>
+                              <div className="text-sm font-bold text-gray-700 mb-1">組（決勝トーナメント進出組）</div>
+                              <select className={inputCls} value={customCert.teamId} onChange={e => selectCustomTeam(e.target.value)}>
+                                <option value="">{teams.length ? '選んでください' : 'このクラスには、まだ決勝トーナメントに進んだ組がいません'}</option>
+                                {teams.map(e => (
+                                  <option key={e.id} value={String(e.id)}>
+                                    {getResultMark(customCert.cls, e.id)}{e.group ? `${e.group}グループ　` : ''}{e.p1Name}・{e.p2Name}（{e.club}）
+                                  </option>
+                                ))}
+                              </select>
+                              <div className="text-xs text-gray-500 mt-1">組を選ぶと、下の名前・所属に入ります。表彰状に載せる前に、手で直せます（エントリーの登録内容は変わりません）。</div>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <div className="text-sm font-bold text-gray-700 mb-1">選手名（1人目）</div>
+                                <input className={inputCls} value={customCert.p1Name} onChange={e => { const v = e.target.value; setCustomCert(prev => ({ ...prev, p1Name: v })); }} />
+                              </div>
+                              <div>
+                                <div className="text-sm font-bold text-gray-700 mb-1">選手名（2人目）</div>
+                                <input className={inputCls} value={customCert.p2Name} onChange={e => { const v = e.target.value; setCustomCert(prev => ({ ...prev, p2Name: v })); }} />
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-sm font-bold text-gray-700 mb-1">所属（空にすると載せません）</div>
+                              <input className={inputCls} value={customCert.club} onChange={e => { const v = e.target.value; setCustomCert(prev => ({ ...prev, club: v })); }} />
+                            </div>
+                            <div className="flex flex-wrap items-end gap-4">
+                              <div>
+                                <div className="text-sm font-bold text-gray-700 mb-1">部数</div>
+                                <input type="number" min="1" max="10" className="w-24 border rounded px-3 py-2 text-base" value={customCert.copies} onChange={e => { const v = e.target.value; setCustomCert(prev => ({ ...prev, copies: v })); }} />
+                              </div>
+                              {config.certTemplate === 'badminton' && (
+                                <div className="space-y-1 text-sm">
+                                  <label className="flex items-center gap-2 cursor-pointer">
+                                    <input type="radio" checked={customLayout === 'overlay'} onChange={() => setCustomCert(prev => ({ ...prev, layout: 'overlay' }))} />
+                                    名前等のみ（ベース印刷した用紙に重ねる）
+                                  </label>
+                                  <label className={`flex items-center gap-2 ${isFullPrintLocked ? 'text-gray-400 cursor-not-allowed' : 'cursor-pointer'}`} title={isFullPrintLocked ? '今回はロックしています' : undefined}>
+                                    <input type="radio" disabled={isFullPrintLocked} checked={customLayout === 'all'} onChange={() => setCustomCert(prev => ({ ...prev, layout: 'all' }))} />
+                                    全体（背景・定型文も）{isFullPrintLocked ? '🔒' : ''}
+                                  </label>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          {config.certTemplate === 'badminton' && (
+                            <div className="shrink-0" style={{ width: 300 }}>
+                              <div className="text-sm font-bold text-gray-700 mb-1">見本</div>
+                              {/* 文字の大きさには下限があり、小さく描くと実際の配置と変わってしまうため、印刷と同じ幅（A4縦＝794px）で描いてから縮める */}
+                              <div className="overflow-hidden border rounded" style={{ width: 300, height: Math.round(300 * 1491 / 1055) }}>
+                                <div className="cert-preview-full" style={{ width: 794, transform: `scale(${300 / 794})`, transformOrigin: 'top left' }}>
+                                  {renderBadmintonCert(customCertItem, 'preview')}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex justify-end gap-3 mt-6">
+                          <button type="button" onClick={() => setCustomCertOpen(false)} className="px-5 py-2.5 rounded border font-bold text-gray-700 hover:bg-gray-50">閉じる</button>
+                          <button
+                            type="button"
+                            onClick={printCustomCert}
+                            disabled={!canPrintCustom}
+                            className={`px-5 py-2.5 rounded font-bold ${canPrintCustom ? 'bg-[#2c5f4e] hover:bg-[#1f4236] text-white' : 'bg-gray-200 text-gray-400 cursor-not-allowed'}`}
+                          >
+                            🖨️ 印刷（{customCopies}部）
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })()}

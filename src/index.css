@@ -183,3 +183,5 @@
 .cert-mode-overlay .cert-badmin-org,
 .cert-mode-overlay .cert-badmin-chief,
 .cert-mode-overlay .cert-badmin-seal { display: none !important; }
+/* 表彰状の個別印刷の見本：印刷と同じ幅で描くため、画面用の幅の上限・余白・影を外す */
+.cert-preview-full .cert-page-badmin { max-width: none !important; margin: 0 !important; box-shadow: none !important; }

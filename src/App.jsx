@@ -7081,9 +7081,12 @@ export default function App() {
 
   const dropTieOrder = (key, order, draggedId, targetId) => {
     if (!draggedId || draggedId === targetId) return;
+    // 下へ動かすときは落とした組の下へ、上へ動かすときは落とした組の上へ入れる
+    // （常に上へ入れると、下へ動かしたときに1つ手前で止まり、2組の同着では入れ替わらない）
+    const movingDown = order.indexOf(draggedId) < order.indexOf(targetId);
     const next = order.filter(id => id !== draggedId);
     const targetIndex = next.indexOf(targetId);
-    next.splice(targetIndex, 0, draggedId);
+    next.splice(movingDown ? targetIndex + 1 : targetIndex, 0, draggedId);
     setTieOrderDraft(prev => ({ ...prev, [key]: next }));
   };
 

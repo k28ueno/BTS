@@ -1205,6 +1205,18 @@ export default function App() {
   // シミュレーションで、1ゲームの時間を実績からの計算値に置き換えている場合の値（nullはマスタの設定値を使う）
   const [simCalculatedGame, setSimCalculatedGame] = useState(null); // { minutes, matchCount, gameCount }
   const [simLeagueRefereeFixed, setSimLeagueRefereeFixed] = useState(false); // シミュレーション：予選の審判を直前の試合の2組に固定して計算する
+  // シミュレーション：予選を別会場で行う部（その部の予選は、この会場のコートを使わないものとして計算する）。
+  // 大会ごとに決まる条件なので、画面を開き直しても残るよう、このブラウザに保存する
+  const [simOffsiteLeagueClasses, setSimOffsiteLeagueClasses] = useState(() => {
+    try { const v = JSON.parse(localStorage.getItem('bts_sim_offsite_league') || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; }
+  });
+  const toggleSimOffsiteLeagueClass = (cls, checked) => {
+    setSimOffsiteLeagueClasses(prev => {
+      const next = checked ? [...new Set([...prev, cls])] : prev.filter(c => c !== cls);
+      try { localStorage.setItem('bts_sim_offsite_league', JSON.stringify(next)); } catch (e) { /* 保存できなくても計算には使える */ }
+      return next;
+    });
+  };
   const [simCourtMode, setSimCourtMode] = useState('shared'); // シミュレーションのコートの使い方：'shared'（共用）／'fixed'（クラス別メインコートに固定）
 
   const [lastCourtReferees, setLastCourtReferees] = useState({});
@@ -7373,20 +7385,22 @@ export default function App() {
 
       // 1試合の時間は「1ゲームの時間 × 試合ルールのゲーム数」。対戦カードがあれば、カードに保存されたルールを使う
       const gameMinutes = simGameMinutes;
-      const leagueTasks = leagueMatches.filter(m => m.status !== 'completed').map(m => ({
+      // 予選を別会場で行う部は、予選の試合も、予選の審判も、この会場のコートの計算に入れない（決勝トーナメントは入れる）
+      const leagueOffsite = simOffsiteLeagueClasses.includes(cls);
+      const leagueTasks = leagueOffsite ? [] : leagueMatches.filter(m => m.status !== 'completed').map(m => ({
         cls,
         duration: gameMinutes * getExpectedGameCount(m.matchRule || getMatchRule(cls, 'league')),
         teams: [m.team1Id, m.team2Id].filter(id => id != null).map(String)
       }));
       // 予選の審判を務められる組（棄権した組は除く）
       const withdrawnIds = getWithdrawnIds();
-      const refereePool = entries.filter(e => e.cls === cls && !withdrawnIds.has(String(e.id))).map(e => ({ id: String(e.id), cls }));
+      const refereePool = leagueOffsite ? [] : entries.filter(e => e.cls === cls && !withdrawnIds.has(String(e.id))).map(e => ({ id: String(e.id), cls }));
       const pendingTournamentMatch = matches.find(m => m.cls === cls && m.matchType === 'tournament' && m.status !== 'completed');
       const tournamentRule = (pendingTournamentMatch && pendingTournamentMatch.matchRule) || getMatchRule(cls, 'tournament');
       const tournamentBracket = { ...tournament.bracket, duration: gameMinutes * getExpectedGameCount(tournamentRule) };
 
       return {
-        cls, count, leagueTotal, leagueRemaining, tournamentTotal, tournamentRemaining,
+        cls, count, leagueTotal, leagueRemaining, tournamentTotal, tournamentRemaining, leagueOffsite,
         leagueTasks, tournamentBracket, refereePool,
         completedMatches,
         remainingMatches: leagueRemaining + tournamentRemaining,
@@ -9905,6 +9919,23 @@ export default function App() {
                         />
                         <span className="text-sm font-bold text-emerald-900">リーグ戦の審判固定</span>
                      </label>
+                     <div
+                       className="flex flex-wrap items-center gap-x-3 gap-y-1 bg-violet-50 border border-violet-300 px-4 py-2 rounded-xl shadow-sm"
+                       title="チェックした部の予選は、別会場で行うものとして、この会場のコートの計算に入れません（決勝トーナメントは入れます）"
+                     >
+                        <span className="text-sm font-bold text-violet-900">予選を別会場で実施:</span>
+                        {(config.classes || []).map(cls => (
+                          <label key={cls} className="flex items-center gap-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              className="w-4 h-4 accent-[#2c5f4e]"
+                              checked={simOffsiteLeagueClasses.includes(cls)}
+                              onChange={e => toggleSimOffsiteLeagueClass(cls, e.target.checked)}
+                            />
+                            <span className="text-sm font-bold text-violet-900">{cls}</span>
+                          </label>
+                        ))}
+                     </div>
                      <div className="flex items-center gap-3 bg-amber-50 border border-amber-300 px-4 py-2 rounded-xl shadow-sm">
                         <span className="text-sm font-bold text-amber-900">基準時間:</span>
                         <select
@@ -9959,7 +9990,7 @@ export default function App() {
                              <tr key={s.cls} className="hover:bg-slate-700/30 text-sm">
                                 <td className="p-2.5 text-left font-bold text-emerald-400">{s.cls}</td>
                                 <td className="p-2.5">{s.count} 組</td>
-                                <td className="p-2.5"><span className="text-orange-300 font-bold">{s.leagueRemaining}</span> / {s.leagueTotal}</td>
+                                <td className="p-2.5"><span className="text-orange-300 font-bold">{s.leagueRemaining}</span> / {s.leagueTotal}{s.leagueOffsite && <span className="ml-1 text-violet-300 font-bold">（別会場）</span>}</td>
                                 <td className="p-2.5"><span className="text-orange-300 font-bold">{s.tournamentRemaining}</span> / {s.tournamentTotal}</td>
                                 <td className="p-2.5 text-emerald-400 font-mono font-bold">{s.completedMatches} 試合</td>
                                 <td className="p-2.5 font-bold text-orange-400 font-mono">{s.remainingMatches} 試合</td>
